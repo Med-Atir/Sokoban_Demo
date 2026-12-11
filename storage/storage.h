@@ -9,6 +9,7 @@ typedef struct {
     char nom[64];
     char prenom[64];
     char created_at[32];
+    int character_id; /* index into the UI's character list (0 = default) */
 } Profile;
 
 typedef struct {
@@ -20,6 +21,7 @@ typedef struct {
     int elapsed_time;
     int undo_remaining;
     int hint_remaining;
+    char *moves; /* move history 'U','D','L','R' from the level start (may be "") */
 } SavedGame;
 
 typedef struct {
@@ -55,6 +57,32 @@ void storage_close_db(void);
  * Find an existing profile by (nom, prenom) or insert a new one.
  */
 bool storage_load_or_create_profile(const char *nom, const char *prenom, Profile *out_profile);
+
+/**
+ * Read a profile by id.
+ */
+bool storage_get_profile(int profile_id, Profile *out_profile);
+
+/**
+ * Rename a profile. Fails if the names are empty or another profile
+ * already uses the same (nom, prenom).
+ */
+bool storage_rename_profile(int profile_id, const char *nom, const char *prenom);
+
+/**
+ * Store the profile's chosen character.
+ */
+bool storage_set_profile_character(int profile_id, int character_id);
+
+/**
+ * Delete a profile with its saved game and all its scores.
+ */
+bool storage_delete_profile(int profile_id);
+
+/**
+ * Number of distinct levels the profile has completed.
+ */
+int storage_count_completed_levels(int profile_id);
 
 /**
  * Save or overwrite the in-progress game for save->profile_id.

@@ -51,6 +51,7 @@ typedef struct {
     SDL_Texture *tex_target;
     SDL_Texture *tex_box;
     SDL_Texture *tex_box_on_target;
+    int character_id; /* active playable character (see ui/characters.h) */
 } AssetsContext;
 
 /**
@@ -79,6 +80,11 @@ void assets_next_theme(AssetsContext *assets);
 ThemeId assets_get_theme(const AssetsContext *assets);
 const char *assets_theme_name(ThemeId theme);
 const ThemePalette *assets_palette(const AssetsContext *assets);
+
+/**
+ * Select the playable character drawn on the board (0 = default).
+ */
+void assets_set_character(AssetsContext *assets, int character_id);
 
 /**
  * Crisp built-in 5x7 bitmap vector glyph text renderer (zero external fonts).

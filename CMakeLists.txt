@@ -48,6 +48,12 @@ add_library(sokoban_storage STATIC
 target_include_directories(sokoban_storage PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sokoban_storage PUBLIC sokoban_core sqlite3)
 
+# <stdatomic.h> (used by the background solver) needs this switch on MSVC.
+if(MSVC)
+    target_compile_options(sokoban_core PUBLIC /experimental:c11atomics)
+    target_compile_definitions(sokoban_core PUBLIC _CRT_SECURE_NO_WARNINGS)
+endif()
+
 if(MSVC)
     target_compile_options(sokoban_core PRIVATE /W4)
     target_compile_options(sokoban_storage PRIVATE /W4)
@@ -59,6 +65,8 @@ endif()
 add_executable(Sokoban
         main.c
         ui/assets.c
+        ui/characters.c
+        ui/ui_solver.c
         ui/ui_board.c
         ui/ui_hud.c
         ui/ui_menus.c
@@ -90,6 +98,8 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_core.c")
     add_executable(sokoban_tests tests/test_core.c)
     target_include_directories(sokoban_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(sokoban_tests PRIVATE
+            SOKOBAN_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test_tmp")
     if(MSVC)
         target_compile_options(sokoban_tests PRIVATE /W4)
     else()

@@ -1,4 +1,5 @@
 #include "ui/ui_board.h"
+#include "ui/characters.h"
 
 #include <math.h>
 #include <string.h>
@@ -11,10 +12,44 @@ void ui_board_init(BoardViewState *bv) {
     bv->anim_duration_ms = UI_BOARD_ANIM_MS;
 }
 
+static float anim_progress(const BoardViewState *bv) {
+    if (!bv->anim_active) {
+        return 1.0f;
+    }
+    float elapsed = (float)(SDL_GetTicks() - bv->anim_start_ms);
+    if (elapsed >= bv->anim_duration_ms) {
+        return 1.0f;
+    }
+    float raw = elapsed / bv->anim_duration_ms;
+    return 1.0f - (1.0f - raw) * (1.0f - raw); /* ease-out */
+}
+
 void ui_board_trigger_anim(BoardViewState *bv, const MoveAnimInfo *info) {
     if (!bv || !info || !info->active) {
         return;
     }
+    /* Start from where things are currently drawn, so fast key presses
+       produce one continuous glide instead of a jump back to the tile. */
+    float pstart_r = (float)info->player_from.row;
+    float pstart_c = (float)info->player_from.col;
+    float bstart_r = (float)info->box_from.row;
+    float bstart_c = (float)info->box_from.col;
+    if (bv->anim_active) {
+        float t = anim_progress(bv);
+        if (bv->player_to.row == info->player_from.row && bv->player_to.col == info->player_from.col) {
+            pstart_r = bv->pstart_row + ((float)bv->player_to.row - bv->pstart_row) * t;
+            pstart_c = bv->pstart_col + ((float)bv->player_to.col - bv->pstart_col) * t;
+        }
+        if (info->pushed_box && bv->pushed_box &&
+            bv->box_to.row == info->box_from.row && bv->box_to.col == info->box_from.col) {
+            bstart_r = bv->bstart_row + ((float)bv->box_to.row - bv->bstart_row) * t;
+            bstart_c = bv->bstart_col + ((float)bv->box_to.col - bv->bstart_col) * t;
+        }
+    }
+    bv->pstart_row = pstart_r;
+    bv->pstart_col = pstart_c;
+    bv->bstart_row = bstart_r;
+    bv->bstart_col = bstart_c;
     bv->anim_active = true;
     bv->anim_start_ms = SDL_GetTicks();
     bv->anim_duration_ms = UI_BOARD_ANIM_MS;
@@ -51,81 +86,10 @@ static void compute_board_layout(const Grid *grid, SDL_FRect viewport,
     }
 }
 
-static void draw_player_sprite(SDL_Renderer *r, const ThemePalette *p,
+static void draw_player_sprite(SDL_Renderer *r, const AssetsContext *assets,
                                float x, float y, float tile, Directions dir) {
-    /* Soft drop shadow */
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(r, 0, 0, 0, 95);
-    SDL_FRect shadow = {
-        x + tile * 0.16f,
-        y + tile * 0.22f,
-        tile * 0.72f,
-        tile * 0.68f
-    };
-    SDL_RenderFillRect(r, &shadow);
-
-    /* Outer dark rim */
-    SDL_SetRenderDrawColor(r, 18, 22, 30, 255);
-    SDL_FRect rim = {
-        x + tile * 0.13f,
-        y + tile * 0.13f,
-        tile * 0.74f,
-        tile * 0.74f
-    };
-    SDL_RenderFillRect(r, &rim);
-
-    /* Body */
-    SDL_SetRenderDrawColor(r, p->player_body.r, p->player_body.g, p->player_body.b, 255);
-    SDL_FRect body = {
-        x + tile * 0.18f,
-        y + tile * 0.18f,
-        tile * 0.64f,
-        tile * 0.64f
-    };
-    SDL_RenderFillRect(r, &body);
-
-    /* Top cap highlight */
-    SDL_SetRenderDrawColor(r, 255, 255, 255, 70);
-    SDL_FRect cap = {
-        body.x + tile * 0.06f,
-        body.y + tile * 0.04f,
-        body.w - tile * 0.12f,
-        tile * 0.12f
-    };
-    SDL_RenderFillRect(r, &cap);
-
-    /* Directional visor / eyes */
-    SDL_FRect visor;
-    SDL_FRect eye1, eye2;
-    switch (dir) {
-    case DIR_UP:
-        visor = (SDL_FRect){body.x + body.w * 0.18f, body.y + body.h * 0.10f, body.w * 0.64f, body.h * 0.24f};
-        eye1  = (SDL_FRect){visor.x + visor.w * 0.16f, visor.y + visor.h * 0.25f, visor.w * 0.20f, visor.h * 0.50f};
-        eye2  = (SDL_FRect){visor.x + visor.w * 0.64f, visor.y + visor.h * 0.25f, visor.w * 0.20f, visor.h * 0.50f};
-        break;
-    case DIR_LEFT:
-        visor = (SDL_FRect){body.x + body.w * 0.10f, body.y + body.h * 0.20f, body.w * 0.26f, body.h * 0.60f};
-        eye1  = (SDL_FRect){visor.x + visor.w * 0.25f, visor.y + visor.h * 0.16f, visor.w * 0.50f, visor.h * 0.20f};
-        eye2  = (SDL_FRect){visor.x + visor.w * 0.25f, visor.y + visor.h * 0.64f, visor.w * 0.50f, visor.h * 0.20f};
-        break;
-    case DIR_RIGHT:
-        visor = (SDL_FRect){body.x + body.w * 0.64f, body.y + body.h * 0.20f, body.w * 0.26f, body.h * 0.60f};
-        eye1  = (SDL_FRect){visor.x + visor.w * 0.25f, visor.y + visor.h * 0.16f, visor.w * 0.50f, visor.h * 0.20f};
-        eye2  = (SDL_FRect){visor.x + visor.w * 0.25f, visor.y + visor.h * 0.64f, visor.w * 0.50f, visor.h * 0.20f};
-        break;
-    case DIR_DOWN:
-    default:
-        visor = (SDL_FRect){body.x + body.w * 0.18f, body.y + body.h * 0.64f, body.w * 0.64f, body.h * 0.24f};
-        eye1  = (SDL_FRect){visor.x + visor.w * 0.16f, visor.y + visor.h * 0.25f, visor.w * 0.20f, visor.h * 0.50f};
-        eye2  = (SDL_FRect){visor.x + visor.w * 0.64f, visor.y + visor.h * 0.25f, visor.w * 0.20f, visor.h * 0.50f};
-        break;
-    }
-
-    SDL_SetRenderDrawColor(r, 24, 30, 42, 235);
-    SDL_RenderFillRect(r, &visor);
-    SDL_SetRenderDrawColor(r, p->player_visor.r, p->player_visor.g, p->player_visor.b, 255);
-    SDL_RenderFillRect(r, &eye1);
-    SDL_RenderFillRect(r, &eye2);
+    characters_draw(r, characters_sanitize(assets->character_id), assets_palette(assets),
+                    x, y, tile, dir, (float)SDL_GetTicks() / 1000.0f);
 }
 
 static void draw_hint_indicator(SDL_Renderer *r, const ThemePalette *p,
@@ -257,12 +221,10 @@ void ui_board_render(SDL_Renderer *r, const AssetsContext *assets,
     float anim_t = 1.0f;
     bool anim_on = false;
     if (bv && bv->anim_active) {
-        Uint64 elapsed = SDL_GetTicks() - bv->anim_start_ms;
-        if ((float)elapsed >= bv->anim_duration_ms) {
+        anim_t = anim_progress(bv);
+        if (anim_t >= 1.0f) {
             bv->anim_active = false;
         } else {
-            float raw = (float)elapsed / bv->anim_duration_ms;
-            anim_t = 1.0f - (1.0f - raw) * (1.0f - raw);
             anim_on = true;
         }
     }
@@ -273,8 +235,8 @@ void ui_board_render(SDL_Renderer *r, const AssetsContext *assets,
 
     /* Animated box */
     if (skip_box) {
-        float br = (float)bv->box_from.row + ((float)bv->box_to.row - (float)bv->box_from.row) * anim_t;
-        float bc = (float)bv->box_from.col + ((float)bv->box_to.col - (float)bv->box_from.col) * anim_t;
+        float br = bv->bstart_row + ((float)bv->box_to.row - bv->bstart_row) * anim_t;
+        float bc = bv->bstart_col + ((float)bv->box_to.col - bv->bstart_col) * anim_t;
         SDL_FRect bdst = {
             board_rect.x + bc * tile,
             board_rect.y + br * tile,
@@ -297,10 +259,10 @@ void ui_board_render(SDL_Renderer *r, const AssetsContext *assets,
         float pr = (float)ppos.row;
         float pc = (float)ppos.col;
         if (anim_on) {
-            pr = (float)bv->player_from.row + ((float)bv->player_to.row - (float)bv->player_from.row) * anim_t;
-            pc = (float)bv->player_from.col + ((float)bv->player_to.col - (float)bv->player_from.col) * anim_t;
+            pr = bv->pstart_row + ((float)bv->player_to.row - bv->pstart_row) * anim_t;
+            pc = bv->pstart_col + ((float)bv->player_to.col - bv->pstart_col) * anim_t;
         }
-        draw_player_sprite(r, p, board_rect.x + pc * tile, board_rect.y + pr * tile, tile, gs->player_dir);
+        draw_player_sprite(r, assets, board_rect.x + pc * tile, board_rect.y + pr * tile, tile, gs->player_dir);
     }
 
     /* Hint directional arrow */
@@ -354,7 +316,7 @@ void ui_board_render_grid_preview(SDL_Renderer *r, const AssetsContext *assets,
         for (int col = 0; col < grid->cols; col++) {
             Cases cell = grid->cells[row][col];
             if (cell == CASE_PLAYER || cell == CASE_PLAYER_ON_TARGET) {
-                draw_player_sprite(r, p,
+                draw_player_sprite(r, assets,
                                    board_rect.x + (float)col * tile,
                                    board_rect.y + (float)row * tile,
                                    tile, player_dir);
@@ -399,35 +361,84 @@ bool ui_board_screen_to_cell(const Grid *grid, SDL_FRect viewport,
     return true;
 }
 
+static void play_move_sound(const GameState *gs, AudioContext *audio) {
+    if (!audio) {
+        return;
+    }
+    if (gs->status == GAME_STATUS_WON) {
+        ui_audio_play(audio, SFX_VICTORY);
+    } else if (gs->status == GAME_STATUS_DEADLOCK) {
+        ui_audio_play(audio, SFX_DEADLOCK);
+    } else if (gs->last_move.pushed_box) {
+        Cases dest = grid_get(gs->grid, gs->last_move.box_to.row, gs->last_move.box_to.col);
+        ui_audio_play(audio, (dest == CASE_BOX_ON_TARGET) ? SFX_TARGET : SFX_PUSH);
+    } else {
+        ui_audio_play(audio, SFX_STEP);
+    }
+}
+
 bool ui_board_handle_key(GameState *gs, BoardViewState *bv, AudioContext *audio,
-                         SDL_Keycode key, bool *out_open_pause) {
+                         const SDL_KeyboardEvent *key, bool *out_open_pause,
+                         bool *out_want_hint) {
     if (out_open_pause) {
         *out_open_pause = false;
     }
-    if (!gs) {
+    if (out_want_hint) {
+        *out_want_hint = false;
+    }
+    if (!gs || !key) {
         return false;
     }
 
+    bool ctrl = (key->mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+
+    /* Shortcuts with Ctrl/Cmd never move the player (Ctrl+Z on AZERTY is
+       on the same key as "up"). */
+    if (ctrl) {
+        if (key->key == SDLK_Z) {
+            if (!key->repeat && game_undo(gs)) {
+                if (audio) ui_audio_play(audio, SFX_UNDO);
+                return true;
+            }
+            return false;
+        }
+        if (key->key == SDLK_Y) {
+            if (!key->repeat && game_redo(gs)) {
+                if (bv && gs->last_move.active) ui_board_trigger_anim(bv, &gs->last_move);
+                play_move_sound(gs, audio);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* Movement is matched by physical key position (scancode): the W/A/S/D
+       positions are Z/Q/S/D on an AZERTY keyboard, so both layouts work. */
     Directions dir = DIR_NONE;
-    switch (key) {
-    case SDLK_UP:
-    case SDLK_W:
-        dir = DIR_UP;
-        break;
-    case SDLK_DOWN:
-    case SDLK_S:
-        dir = DIR_DOWN;
-        break;
-    case SDLK_LEFT:
-    case SDLK_A:
-    case SDLK_Q:
-        dir = DIR_LEFT;
-        break;
-    case SDLK_RIGHT:
-    case SDLK_D:
-        dir = DIR_RIGHT;
-        break;
-    case SDLK_Z:
+    switch (key->scancode) {
+    case SDL_SCANCODE_UP:    case SDL_SCANCODE_W: dir = DIR_UP;    break;
+    case SDL_SCANCODE_DOWN:  case SDL_SCANCODE_S: dir = DIR_DOWN;  break;
+    case SDL_SCANCODE_LEFT:  case SDL_SCANCODE_A: dir = DIR_LEFT;  break;
+    case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D: dir = DIR_RIGHT; break;
+    default: break;
+    }
+    if (dir != DIR_NONE) {
+        if (game_move(gs, dir)) {
+            if (bv && gs->last_move.active) {
+                ui_board_trigger_anim(bv, &gs->last_move);
+            }
+            play_move_sound(gs, audio);
+            return true;
+        }
+        return false;
+    }
+
+    /* Actions: matched by the letter printed on the key. Held keys don't
+       auto-repeat actions (so holding U can't burn every undo at once). */
+    if (key->repeat) {
+        return false;
+    }
+    switch (key->key) {
     case SDLK_U:
     case SDLK_BACKSPACE:
         if (game_undo(gs)) {
@@ -440,15 +451,7 @@ bool ui_board_handle_key(GameState *gs, BoardViewState *bv, AudioContext *audio,
             if (bv && gs->last_move.active) {
                 ui_board_trigger_anim(bv, &gs->last_move);
             }
-            if (audio) {
-                if (gs->status == GAME_STATUS_WON) {
-                    ui_audio_play(audio, SFX_VICTORY);
-                } else if (gs->status == GAME_STATUS_DEADLOCK) {
-                    ui_audio_play(audio, SFX_DEADLOCK);
-                } else {
-                    ui_audio_play(audio, gs->last_move.pushed_box ? SFX_PUSH : SFX_STEP);
-                }
-            }
+            play_move_sound(gs, audio);
             return true;
         }
         return false;
@@ -458,11 +461,10 @@ bool ui_board_handle_key(GameState *gs, BoardViewState *bv, AudioContext *audio,
         if (audio) ui_audio_play(audio, SFX_RESET);
         return true;
     case SDLK_H:
-        if (game_request_hint(gs) != DIR_NONE) {
-            if (audio) ui_audio_play(audio, SFX_CLICK);
-            return true;
+        if (out_want_hint) {
+            *out_want_hint = true;
         }
-        return false;
+        return true;
     case SDLK_M:
         if (audio) ui_audio_toggle_mute(audio);
         return true;
@@ -475,27 +477,5 @@ bool ui_board_handle_key(GameState *gs, BoardViewState *bv, AudioContext *audio,
     default:
         break;
     }
-
-    if (dir != DIR_NONE) {
-        if (game_move(gs, dir)) {
-            if (bv && gs->last_move.active) {
-                ui_board_trigger_anim(bv, &gs->last_move);
-            }
-            if (audio) {
-                if (gs->status == GAME_STATUS_WON) {
-                    ui_audio_play(audio, SFX_VICTORY);
-                } else if (gs->status == GAME_STATUS_DEADLOCK) {
-                    ui_audio_play(audio, SFX_DEADLOCK);
-                } else if (gs->last_move.pushed_box) {
-                    Cases dest = grid_get(gs->grid, gs->last_move.box_to.row, gs->last_move.box_to.col);
-                    ui_audio_play(audio, (dest == CASE_BOX_ON_TARGET) ? SFX_TARGET : SFX_PUSH);
-                } else {
-                    ui_audio_play(audio, SFX_STEP);
-                }
-            }
-            return true;
-        }
-    }
-
     return false;
 }

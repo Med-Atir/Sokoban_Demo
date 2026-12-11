@@ -9,6 +9,7 @@
 #include "ui/ui_audio.h"
 #include "ui/ui_board.h"
 #include "ui/ui_editor.h"
+#include "ui/ui_solver.h"
 
 #define UI_MAX_LEVELS 64
 #define UI_MAX_SCORES 12
@@ -22,7 +23,9 @@ typedef enum {
     SCREEN_TOP_SCORES,
     SCREEN_REPLAY,
     SCREEN_CONTROLS,
-    SCREEN_EDITOR
+    SCREEN_EDITOR,
+    SCREEN_PROFILE,
+    SCREEN_CHARACTERS
 } UIScreen;
 
 typedef struct {
@@ -59,6 +62,24 @@ typedef struct {
 
     /* Sub-controller for editor */
     EditorContext editor;
+
+    /* Background BFS (hints & optimal solution) */
+    SolverJob solver;
+    bool optimal_pending;
+
+    /* Profile screen (view / edit name / delete) */
+    Profile profile_view;
+    int profile_completed;
+    bool profile_editing;
+    bool profile_confirm_delete;
+    char edit_nom[48];
+    char edit_prenom[48];
+    int edit_field; /* 0 = nom, 1 = prenom */
+    char profile_msg[128];
+    bool profile_msg_is_error;
+
+    /* Character selection */
+    UIScreen characters_return_screen;
 } MenuContext;
 
 void ui_menus_init(MenuContext *mc);

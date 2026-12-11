@@ -10,6 +10,12 @@
 #include "core/stack.h"
 #include "storage/storage.h"
 
+/* Scratch files go in the test's own build directory (always writable by
+   whoever builds), never in a shared fixed path like /tmp. */
+#ifndef SOKOBAN_TEST_TMP
+#define SOKOBAN_TEST_TMP "test_tmp"
+#endif
+
 static void test_grid_and_rules(void) {
     const char *raw =
         "#######\n"
@@ -97,7 +103,7 @@ static void test_stack_and_storage(void) {
     free(s);
     stack_clear(&p);
 
-    const char *test_db = "/tmp/sokoban_test_suite.db";
+    const char *test_db = SOKOBAN_TEST_TMP "/suite.db";
     remove(test_db);
     assert(storage_init_db(test_db));
 
@@ -133,7 +139,7 @@ static void test_stack_and_storage(void) {
 }
 
 static void test_game_orchestration(void) {
-    const char *test_db = "/tmp/sokoban_test_game.db";
+    const char *test_db = SOKOBAN_TEST_TMP "/game.db";
     remove(test_db);
     assert(storage_init_db(test_db));
 
@@ -172,9 +178,16 @@ static void test_game_orchestration(void) {
     assert(game_resume_saved(&resumed, prof.id));
     assert(resumed.steps == 1);
     assert(resumed.undo_remaining == GAME_DEFAULT_UNDO_QUOTA - 1);
+    /* Move history survives a save/resume, so Undo still works */
+    assert(stack_size(&resumed.undo_stack) == 1);
+    assert(game_undo(&resumed));
+    assert(resumed.steps == 0);
+    assert(game_redo(&resumed));
 
-    /* Play to victory using BFS hints */
+    /* Play to victory using BFS hints; reset keeps the per-game quotas */
+    int undo_before = resumed.undo_remaining;
     game_reset(&resumed);
+    assert(resumed.undo_remaining == undo_before);
     while (resumed.status == GAME_STATUS_PLAYING) {
         Directions next = bfs_get_hint(resumed.grid, 50000);
         assert(next != DIR_NONE);
@@ -197,7 +210,7 @@ static void test_game_orchestration(void) {
 
     /* Custom level export test */
     char exported_path[512] = "";
-    assert(storage_save_custom_level("/tmp/sokoban_custom_test", resumed.initial_grid,
+    assert(storage_save_custom_level(SOKOBAN_TEST_TMP "/custom_levels", resumed.initial_grid,
                                      "Unit Map", exported_path, sizeof(exported_path)));
     Grid *reloaded = storage_load_level(exported_path);
     assert(reloaded != NULL);
@@ -210,6 +223,123 @@ static void test_game_orchestration(void) {
     storage_close_db();
     remove(test_db);
     printf("[PASS] test_game_orchestration\n");
+}
+
+static bool grids_equal(const Grid *a, const Grid *b) {
+    if (a->rows != b->rows || a->cols != b->cols) return false;
+    for (int r = 0; r < a->rows; r++) {
+        if (memcmp(a->cells[r], b->cells[r], (size_t)a->cols * sizeof(Cases)) != 0) return false;
+    }
+    return a->player_pos.row == b->player_pos.row && a->player_pos.col == b->player_pos.col;
+}
+
+/* Random walks on every level: each move must keep the board consistent,
+   be exactly reversible by rules_unmove, and replay identically from its
+   move string. A refused move must not change the board. */
+static void test_movement_fuzz(void) {
+    LevelInfo levels[64];
+    int count = storage_list_levels("assets/levels", levels, 64);
+    unsigned int seed = 12345u;
+    long moves_checked = 0;
+    for (int i = 0; i < count; i++) {
+        Grid *start = storage_load_level(levels[i].path);
+        assert(start != NULL);
+        int boxes = grid_count_boxes(start);
+        for (int trial = 0; trial < 100; trial++) {
+            Grid *g = grid_clone(start);
+            MvtPile hist;
+            stack_init(&hist);
+            for (int k = 0; k < 150; k++) {
+                seed = seed * 1103515245u + 12345u;
+                Directions d = (Directions)((seed >> 16) % 4);
+                Grid *before = grid_clone(g);
+                MoveResult mr = rules_move(g, d);
+                if (mr.moved) {
+                    stack_push(&hist, d, mr.pushed_box);
+                    Position f = grid_find_player(g);
+                    assert(f.row == g->player_pos.row && f.col == g->player_pos.col);
+                    assert(grid_count_boxes(g) == boxes);
+                    assert(abs(mr.new_player.row - mr.prev_player.row) +
+                           abs(mr.new_player.col - mr.prev_player.col) == 1);
+                    Grid *back = grid_clone(g);
+                    assert(rules_unmove(back, d, mr.pushed_box));
+                    assert(grids_equal(back, before));
+                    grid_free(back);
+                    moves_checked++;
+                } else {
+                    assert(grids_equal(g, before));
+                }
+                grid_free(before);
+            }
+            char *str = stack_to_string(&hist);
+            Grid *replayed = grid_clone(start);
+            assert(rules_apply_sequence(replayed, str, -1, NULL, NULL));
+            assert(grids_equal(replayed, g));
+            grid_free(replayed);
+            free(str);
+            stack_clear(&hist);
+            grid_free(g);
+        }
+        grid_free(start);
+    }
+    printf("[PASS] test_movement_fuzz (%ld moves checked)\n", moves_checked);
+}
+
+static void test_quotas(void) {
+    GameState gs;
+    game_init(&gs);
+    assert(game_start_level(&gs, 1, "assets/levels/level_01.txt", "Level 01"));
+    assert(gs.undo_remaining == 3 && gs.hint_remaining == 1);
+    assert(game_request_hint(&gs) != DIR_NONE);
+    assert(gs.hint_remaining == 0);
+    assert(!game_can_request_hint(&gs));
+    assert(game_request_hint(&gs) == DIR_NONE);
+
+    /* walk back and forth, then use all 3 undos */
+    for (int i = 0; i < 4; i++) {
+        assert(game_move(&gs, (i % 2) ? DIR_RIGHT : DIR_LEFT));
+    }
+    assert(game_undo(&gs) && game_undo(&gs) && game_undo(&gs));
+    assert(gs.undo_remaining == 0);
+    assert(!game_undo(&gs));
+    game_cleanup(&gs);
+    printf("[PASS] test_quotas\n");
+}
+
+static void test_profile_management(void) {
+    const char *test_db = SOKOBAN_TEST_TMP "/profiles.db";
+    remove(test_db);
+    assert(storage_init_db(test_db));
+
+    Profile a, b, got;
+    assert(storage_load_or_create_profile("Alpha", "One", &a));
+    assert(storage_load_or_create_profile("Beta", "Two", &b));
+    assert(a.character_id == 0);
+
+    assert(storage_get_profile(a.id, &got) && strcmp(got.nom, "Alpha") == 0);
+    assert(storage_rename_profile(a.id, "Gamma", "Three"));
+    assert(storage_get_profile(a.id, &got) && strcmp(got.nom, "Gamma") == 0);
+    assert(!storage_rename_profile(a.id, "Beta", "Two")); /* taken */
+    assert(!storage_rename_profile(a.id, "  ", "X"));     /* empty */
+
+    assert(storage_set_profile_character(a.id, 4));
+    assert(storage_get_profile(a.id, &got) && got.character_id == 4);
+
+    bool rec = false;
+    assert(storage_update_score(a.id, 1, 10, 2, 5, "UD", &rec));
+    assert(storage_count_completed_levels(a.id) == 1);
+    SavedGame sv = {.profile_id = a.id, .level_id = 1, .grid_state = "#@#", .moves = "LR"};
+    assert(storage_save_game(&sv));
+
+    assert(storage_delete_profile(a.id));
+    assert(!storage_get_profile(a.id, &got));
+    assert(!storage_has_saved_game(a.id, NULL));
+    assert(storage_count_completed_levels(a.id) == 0);
+    assert(storage_get_profile(b.id, &got)); /* others untouched */
+
+    storage_close_db();
+    remove(test_db);
+    printf("[PASS] test_profile_management\n");
 }
 
 static void test_all_levels_solvable(void) {
@@ -250,6 +380,9 @@ int main(void) {
     test_deadlock_detection();
     test_stack_and_storage();
     test_game_orchestration();
+    test_movement_fuzz();
+    test_quotas();
+    test_profile_management();
     test_all_levels_solvable();
     printf("ALL CORE & STORAGE TESTS PASSED!\n");
     return 0;

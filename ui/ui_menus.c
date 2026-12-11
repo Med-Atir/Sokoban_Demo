@@ -1,7 +1,9 @@
 #include "ui/ui_menus.h"
 #include "ui/ui_hud.h"
+#include "ui/characters.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,16 +23,102 @@ void ui_menus_init(MenuContext *mc) {
     mc->screen = SCREEN_LOGIN;
     mc->replay_return_screen = SCREEN_MAIN_MENU;
     mc->replay_speed = 1;
+    mc->characters_return_screen = SCREEN_MAIN_MENU;
     ui_editor_init(&mc->editor);
+    ui_solver_init(&mc->solver);
 }
 
 void ui_menus_free(MenuContext *mc) {
     if (!mc) {
         return;
     }
+    ui_solver_cancel(&mc->solver);
     storage_free_score_entries(mc->top_scores, mc->top_score_count);
     mc->top_score_count = 0;
     ui_editor_free(&mc->editor);
+}
+
+/* ---- Background solver helpers ---- */
+
+static void request_hint(MenuContext *mc, GameState *gs) {
+    if (!game_can_request_hint(gs)) {
+        if (gs->status == GAME_STATUS_PLAYING && gs->hint_remaining <= 0) {
+            ui_menus_show_toast(mc, "No hint left (1 per game).");
+        }
+        return;
+    }
+    if (ui_solver_busy(&mc->solver)) {
+        if (mc->solver.kind == SOLVER_JOB_HINT && mc->solver.state_version == gs->state_version) {
+            return; /* already thinking about this exact position */
+        }
+        ui_solver_cancel(&mc->solver);
+        mc->optimal_pending = false;
+    }
+    if (ui_solver_start(&mc->solver, SOLVER_JOB_HINT, gs->grid, GAME_BFS_MAX_STATES,
+                        gs->state_version)) {
+        ui_menus_show_toast(mc, "Thinking...");
+    }
+}
+
+static void start_replay_screen(MenuContext *mc, GameState *gs, BoardViewState *bv,
+                                const char *level_path, const char *moves,
+                                const char *title, UIScreen return_to) {
+    if (game_start_replay(gs, level_path, moves, title)) {
+        snprintf(mc->replay_title, sizeof(mc->replay_title), "%s", title);
+        mc->replay_return_screen = return_to;
+        mc->replay_playing = true;
+        mc->last_replay_step_ms = SDL_GetTicks();
+        ui_board_init(bv);
+        mc->screen = SCREEN_REPLAY;
+    }
+}
+
+static void watch_optimal(MenuContext *mc, GameState *gs, BoardViewState *bv) {
+    char title[160];
+    snprintf(title, sizeof(title), "BFS OPTIMAL (%d steps): %s",
+             gs->optimal_length, gs->level_name);
+    /* game_start_replay copies the moves before freeing the old buffers */
+    start_replay_screen(mc, gs, bv, gs->level_path, gs->optimal_solution, title, SCREEN_MAIN_MENU);
+}
+
+static void poll_solver(MenuContext *mc, GameState *gs, BoardViewState *bv, AudioContext *audio) {
+    SolverJobKind kind = SOLVER_JOB_NONE;
+    unsigned int version = 0;
+    BfsResult res;
+    if (!ui_solver_poll(&mc->solver, &kind, &version, &res)) {
+        return;
+    }
+    bool fresh = (version == gs->state_version);
+
+    if (kind == SOLVER_JOB_HINT) {
+        mc->toast_until_ms = 0; /* hide "Thinking..." */
+        if (fresh) {
+            Directions d = (res.solved && res.moves && res.moves[0]) ? char_to_dir(res.moves[0]) : DIR_NONE;
+            if (d == DIR_NONE) {
+                ui_menus_show_toast(mc, "No solution from here: try Undo or Reset.");
+            } else if (game_apply_hint(gs, d) && audio) {
+                ui_audio_play(audio, SFX_CLICK);
+            }
+        }
+        bfs_result_free(&res);
+        return;
+    }
+
+    if (kind == SOLVER_JOB_OPTIMAL) {
+        bool was_pending = mc->optimal_pending;
+        mc->optimal_pending = false;
+        mc->toast_until_ms = 0;
+        if (fresh && res.solved && res.moves) {
+            game_set_optimal_solution(gs, res.moves, res.move_count);
+            res.moves = NULL;
+            if (was_pending && mc->screen == SCREEN_VICTORY) {
+                watch_optimal(mc, gs, bv);
+            }
+        } else if (fresh && was_pending) {
+            ui_menus_show_toast(mc, "BFS solver exceeded state limit on this map.");
+        }
+        bfs_result_free(&res);
+    }
 }
 
 void ui_menus_refresh_levels(MenuContext *mc, int profile_id) {
@@ -69,7 +157,8 @@ void ui_menus_show_toast(MenuContext *mc, const char *msg) {
     mc->toast_until_ms = SDL_GetTicks() + 2600ULL;
 }
 
-static void submit_login(MenuContext *mc, GameState *gs, AudioContext *audio, SDL_Window *window) {
+static void submit_login(MenuContext *mc, GameState *gs, AssetsContext *assets,
+                         AudioContext *audio, SDL_Window *window) {
     Profile prof;
     if (!storage_load_or_create_profile(mc->input_nom, mc->input_prenom, &prof)) {
         snprintf(mc->login_error, sizeof(mc->login_error),
@@ -79,6 +168,9 @@ static void submit_login(MenuContext *mc, GameState *gs, AudioContext *audio, SD
     }
     mc->login_error[0] = '\0';
     game_set_profile(gs, prof.id, prof.nom, prof.prenom);
+    if (assets) {
+        assets_set_character(assets, characters_sanitize(prof.character_id));
+    }
     ui_menus_refresh_levels(mc, prof.id);
     if (window) {
         SDL_StopTextInput(window);
@@ -94,6 +186,8 @@ static void start_level_index(MenuContext *mc, GameState *gs, BoardViewState *bv
         return;
     }
     const LevelInfo *lvl = &mc->levels[idx];
+    ui_solver_cancel(&mc->solver);
+    mc->optimal_pending = false;
     if (game_start_level(gs, lvl->level_id, lvl->path, lvl->name)) {
         ui_board_init(bv);
         mc->screen = SCREEN_PLAYING;
@@ -127,6 +221,8 @@ static LoginLayout get_login_layout(float win_w, float win_h) {
 
 typedef struct {
     SDL_FRect btn_switch_user;
+    SDL_FRect btn_character;
+    SDL_FRect chip_profile;
     SDL_FRect btn_resume;
     SDL_FRect btn_scores;
     SDL_FRect btn_editor;
@@ -145,6 +241,9 @@ static MainMenuLayout get_main_menu_layout(const MenuContext *mc, float win_w, f
 
     float top_y = 14.0f;
     l.btn_switch_user = (SDL_FRect){win_w - 170.0f, top_y, 150.0f, 36.0f};
+    l.btn_character = (SDL_FRect){win_w - 310.0f, top_y, 130.0f, 36.0f};
+    float chip_w = fminf(320.0f, l.btn_character.x - 200.0f - 12.0f);
+    l.chip_profile = (SDL_FRect){196.0f, 8.0f, chip_w, 48.0f};
 
     float bar_y = 78.0f;
     float x = 20.0f;
@@ -272,12 +371,107 @@ static ScoresLayout get_scores_layout(const MenuContext *mc, float win_w, float 
     return l;
 }
 
+typedef struct {
+    SDL_FRect card;
+    SDL_FRect avatar;
+    SDL_FRect nom_box;
+    SDL_FRect prenom_box;
+    SDL_FRect btn_edit;
+    SDL_FRect btn_character;
+    SDL_FRect btn_delete;
+    SDL_FRect btn_back;
+    SDL_FRect btn_confirm; /* Save (editing) / Yes, delete (confirm) */
+    SDL_FRect btn_cancel;
+} ProfileLayout;
+
+static ProfileLayout get_profile_layout(float win_w, float win_h) {
+    float cw = 620.0f, ch = 440.0f;
+    float cx = (win_w - cw) * 0.5f, cy = (win_h - ch) * 0.5f;
+    ProfileLayout l;
+    l.card = (SDL_FRect){cx, cy, cw, ch};
+    l.avatar = (SDL_FRect){cx + 36.0f, cy + 84.0f, 150.0f, 150.0f};
+    l.nom_box = (SDL_FRect){cx + 220.0f, cy + 110.0f, cw - 256.0f, 38.0f};
+    l.prenom_box = (SDL_FRect){cx + 220.0f, cy + 190.0f, cw - 256.0f, 38.0f};
+    float bw = 172.0f, gap = 14.0f;
+    float bx = cx + (cw - 3.0f * bw - 2.0f * gap) * 0.5f;
+    float by = cy + ch - 116.0f;
+    l.btn_edit = (SDL_FRect){bx, by, bw, 40.0f};
+    l.btn_character = (SDL_FRect){bx + bw + gap, by, bw, 40.0f};
+    l.btn_delete = (SDL_FRect){bx + 2.0f * (bw + gap), by, bw, 40.0f};
+    l.btn_back = (SDL_FRect){cx + cw * 0.5f - 100.0f, cy + ch - 60.0f, 200.0f, 38.0f};
+    l.btn_confirm = (SDL_FRect){cx + cw * 0.5f - 200.0f, by, 186.0f, 40.0f};
+    l.btn_cancel = (SDL_FRect){cx + cw * 0.5f + 14.0f, by, 186.0f, 40.0f};
+    return l;
+}
+
+/* Card rectangle for character `i`; works for any number of characters. */
+static SDL_FRect get_character_card(int i, float win_w, float win_h) {
+    int count = characters_count();
+    int cols = (count <= 6) ? 3 : 4;
+    int rows = (count + cols - 1) / cols;
+    float top = 96.0f, bottom = win_h - 70.0f;
+    float gap = 18.0f;
+    float cw = fminf(260.0f, (win_w - 40.0f - gap * (float)(cols - 1)) / (float)cols);
+    float ch = fminf(270.0f, (bottom - top - gap * (float)(rows - 1)) / (float)rows);
+    float total_w = cw * (float)cols + gap * (float)(cols - 1);
+    float x0 = (win_w - total_w) * 0.5f;
+    return (SDL_FRect){x0 + (float)(i % cols) * (cw + gap),
+                       top + (float)(i / cols) * (ch + gap), cw, ch};
+}
+
+static SDL_FRect get_characters_back_btn(float win_w, float win_h) {
+    return (SDL_FRect){win_w * 0.5f - 100.0f, win_h - 56.0f, 200.0f, 38.0f};
+}
+
+/* ---- Profile helpers ---- */
+
+static void open_profile_screen(MenuContext *mc, const GameState *gs) {
+    mc->profile_editing = false;
+    mc->profile_confirm_delete = false;
+    mc->profile_msg[0] = '\0';
+    if (!storage_get_profile(gs->profile_id, &mc->profile_view)) {
+        memset(&mc->profile_view, 0, sizeof(mc->profile_view));
+    }
+    mc->profile_completed = storage_count_completed_levels(gs->profile_id);
+    mc->screen = SCREEN_PROFILE;
+}
+
+static void set_profile_msg(MenuContext *mc, const char *msg, bool is_error) {
+    snprintf(mc->profile_msg, sizeof(mc->profile_msg), "%s", msg);
+    mc->profile_msg_is_error = is_error;
+}
+
+static void append_name_text(char *target, size_t cap, const char *text) {
+    for (size_t i = 0; text[i] != '\0'; i++) {
+        size_t len = strlen(target);
+        unsigned char ch = (unsigned char)text[i];
+        if (len + 1 < cap && (isalnum(ch) || ch == ' ' || ch == '-' || ch == '\'')) {
+            target[len] = (char)ch;
+            target[len + 1] = '\0';
+        }
+    }
+}
+
+/* Shorten `text` with "..." so it fits `max_w` pixels at `scale`. */
+static void fit_text(const char *text, float max_w, float scale, char *out, size_t out_size) {
+    snprintf(out, out_size, "%s", text);
+    size_t len = strlen(out);
+    while (len > 3 && assets_measure_text_width(out, scale) > max_w) {
+        len--;
+        out[len] = '\0';
+        if (len > 3) {
+            memcpy(out + len - 3, "...", 3);
+        }
+    }
+}
+
 /* ---- Update (Replay Timer + Toasts) ---- */
 
 void ui_menus_update(MenuContext *mc, GameState *gs, BoardViewState *bv, AudioContext *audio) {
     if (!mc || !gs) {
         return;
     }
+    poll_solver(mc, gs, bv, audio);
     if (mc->screen == SCREEN_REPLAY && mc->replay_playing) {
         Uint64 now = SDL_GetTicks();
         Uint64 interval = (Uint64)(420 / (mc->replay_speed > 0 ? mc->replay_speed : 1));
@@ -356,10 +550,22 @@ static void render_main_menu(SDL_Renderer *r, const AssetsContext *assets,
     assets_draw_panel(r, hdr, p->hud_bg, p->panel_border);
     assets_draw_text(r, "SOKOBAN", 20.0f, 14.0f, 3.4f, p->accent);
 
-    char welcome[140];
-    snprintf(welcome, sizeof(welcome), "Player: %s %s", gs->profile_prenom, gs->profile_nom);
-    assets_draw_text(r, welcome, 220.0f, 24.0f, 2.0f, p->text_primary);
+    /* Profile chip: avatar + name, opens the profile screen */
+    if (l.chip_profile.w > 80.0f) {
+        bool hov = assets_point_in_rect(mx, my, l.chip_profile);
+        assets_draw_panel(r, l.chip_profile, hov ? p->button_hover : p->panel_bg,
+                          hov ? p->accent : p->panel_border);
+        characters_draw(r, characters_sanitize(assets->character_id), p,
+                        l.chip_profile.x + 4.0f, l.chip_profile.y + 4.0f, 40.0f, DIR_DOWN,
+                        (float)SDL_GetTicks() / 1000.0f);
+        char full[140], shown[140];
+        snprintf(full, sizeof(full), "%s %s", gs->profile_prenom, gs->profile_nom);
+        fit_text(full, l.chip_profile.w - 60.0f, 1.8f, shown, sizeof(shown));
+        assets_draw_text(r, shown, l.chip_profile.x + 52.0f, l.chip_profile.y + 10.0f, 1.8f, p->text_primary);
+        assets_draw_text(r, "My Profile >", l.chip_profile.x + 52.0f, l.chip_profile.y + 30.0f, 1.2f, p->text_muted);
+    }
 
+    assets_draw_button(r, assets, l.btn_character, "Character", 1.5f, mx, my, false, false);
     assets_draw_button(r, assets, l.btn_switch_user, "Switch Profile", 1.5f, mx, my, false, false);
 
     /* Action Toolbar */
@@ -502,9 +708,11 @@ static void render_victory_modal(SDL_Renderer *r, const AssetsContext *assets,
     }
 
     assets_draw_button(r, assets, l.btns[0], "Watch My Replay", 1.7f, mx, my, false, gs->steps == 0);
-    assets_draw_button(r, assets, l.btns[1], "Watch Optimal Solution (BFS)", 1.7f, mx, my, true, false);
+    assets_draw_button(r, assets, l.btns[1],
+                       mc->optimal_pending ? "Computing Optimal..." : "Watch Optimal Solution (BFS)",
+                       1.7f, mx, my, true, mc->optimal_pending);
     assets_draw_button(r, assets, l.btns[2],
-                       gs->is_test_play ? "Back to Editor" : "Next Level",
+                       gs->is_test_play ? "Back to Editor" : (has_next ? "Next Level" : "Last Level Done!"),
                        1.7f, mx, my, false, !gs->is_test_play && !has_next);
     assets_draw_button(r, assets, l.btns[3], "Main Menu", 1.7f, mx, my, false, false);
 }
@@ -606,11 +814,11 @@ static void render_controls(SDL_Renderer *r, const AssetsContext *assets,
                               2.6f, p->accent);
 
     static const char *lines[] = {
-        "Move Player        : Arrow Keys / WASD / Q",
-        "Undo Last Move     : U / Z / Backspace (Quota: 15)",
-        "Redo Undone Move   : Y",
-        "Reset Level        : R",
-        "BFS Optimal Hint   : H (Quota: 5)",
+        "Move Player        : Arrows / WASD (ZQSD on AZERTY)",
+        "Undo Last Move     : U / Backspace / Ctrl+Z (3 per game)",
+        "Redo Undone Move   : Y / Ctrl+Y",
+        "Reset Level        : R (quotas are not refilled)",
+        "BFS Optimal Hint   : H (1 per game)",
         "Toggle Sound Mute  : M",
         "Pause / Save Menu  : Esc or P",
         "Deadlock Warning   : Auto-detects corner, wall & 2x2 traps",
@@ -626,6 +834,113 @@ static void render_controls(SDL_Renderer *r, const AssetsContext *assets,
 
     SDL_FRect back_btn = {card.x + card.w * 0.5f - 100.0f, card.y + card.h - 56.0f, 200.0f, 38.0f};
     assets_draw_button(r, assets, back_btn, "Back to Menu", 1.7f, mx, my, true, false);
+}
+
+static void draw_text_field(SDL_Renderer *r, const ThemePalette *p, const char *label,
+                            SDL_FRect box, const char *value, bool active) {
+    assets_draw_text(r, label, box.x, box.y - 20.0f, 1.6f, p->text_muted);
+    assets_draw_panel(r, box, p->bg_board, active ? p->accent : p->panel_border);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s%s", value, active ? "_" : "");
+    assets_draw_text(r, buf, box.x + 12.0f, box.y + 11.0f, 2.0f, p->text_primary);
+}
+
+static void render_profile(SDL_Renderer *r, const AssetsContext *assets,
+                           const MenuContext *mc, float win_w, float win_h,
+                           float mx, float my) {
+    const ThemePalette *p = assets_palette(assets);
+    ProfileLayout l = get_profile_layout(win_w, win_h);
+    assets_draw_panel(r, l.card, p->panel_bg, p->accent);
+    assets_draw_text_centered(r, "MY PROFILE",
+                              (SDL_FRect){l.card.x, l.card.y + 20.0f, l.card.w, 34.0f}, 2.8f, p->accent);
+
+    assets_draw_panel(r, l.avatar, p->bg_board, p->panel_border);
+    characters_draw(r, characters_sanitize(assets->character_id), p,
+                    l.avatar.x + 10.0f, l.avatar.y + 10.0f, l.avatar.w - 20.0f, DIR_DOWN,
+                    (float)SDL_GetTicks() / 1000.0f);
+    assets_draw_text_centered(r, characters_name(characters_sanitize(assets->character_id)),
+                              (SDL_FRect){l.avatar.x, l.avatar.y + l.avatar.h + 6.0f, l.avatar.w, 20.0f},
+                              1.7f, p->text_primary);
+
+    float tx = l.nom_box.x;
+    if (mc->profile_editing) {
+        draw_text_field(r, p, "LAST NAME (NOM):", l.nom_box, mc->edit_nom, mc->edit_field == 0);
+        draw_text_field(r, p, "FIRST NAME (PRENOM):", l.prenom_box, mc->edit_prenom, mc->edit_field == 1);
+        assets_draw_button(r, assets, l.btn_confirm, "Save", 1.8f, mx, my, true, false);
+        assets_draw_button(r, assets, l.btn_cancel, "Cancel", 1.8f, mx, my, false, false);
+    } else if (mc->profile_confirm_delete) {
+        assets_draw_text(r, "Delete this profile?", tx, l.card.y + 100.0f, 2.2f, p->danger);
+        assets_draw_text(r, "Its saved game and all its scores", tx, l.card.y + 140.0f, 1.6f, p->text_primary);
+        assets_draw_text(r, "will be erased. This can't be undone.", tx, l.card.y + 164.0f, 1.6f, p->text_primary);
+        assets_draw_button(r, assets, l.btn_confirm, "Yes, delete", 1.8f, mx, my, false, false);
+        assets_draw_button(r, assets, l.btn_cancel, "Cancel", 1.8f, mx, my, true, false);
+    } else {
+        const Profile *pf = &mc->profile_view;
+        char line[160], shown[160];
+        float maxw = l.card.x + l.card.w - tx - 24.0f;
+        snprintf(line, sizeof(line), "%s %s", pf->prenom, pf->nom);
+        fit_text(line, maxw, 2.4f, shown, sizeof(shown));
+        assets_draw_text(r, shown, tx, l.card.y + 96.0f, 2.4f, p->text_primary);
+        snprintf(line, sizeof(line), "Member since: %.10s", pf->created_at[0] ? pf->created_at : "-");
+        assets_draw_text(r, line, tx, l.card.y + 140.0f, 1.6f, p->text_muted);
+        snprintf(line, sizeof(line), "Levels completed: %d / %d", mc->profile_completed, mc->level_count);
+        assets_draw_text(r, line, tx, l.card.y + 168.0f, 1.6f, p->text_muted);
+        if (mc->has_saved_game) {
+            snprintf(line, sizeof(line), "Saved game: level %d", mc->saved_level_id);
+        } else {
+            snprintf(line, sizeof(line), "Saved game: none");
+        }
+        assets_draw_text(r, line, tx, l.card.y + 196.0f, 1.6f, p->text_muted);
+
+        assets_draw_button(r, assets, l.btn_edit, "Edit Name", 1.6f, mx, my, false, false);
+        assets_draw_button(r, assets, l.btn_character, "Change Character", 1.5f, mx, my, true, false);
+        assets_draw_button(r, assets, l.btn_delete, "Delete Profile", 1.6f, mx, my, false, false);
+        assets_draw_button(r, assets, l.btn_back, "Back to Menu", 1.7f, mx, my, false, false);
+    }
+
+    if (mc->profile_msg[0] != '\0') {
+        assets_draw_text_centered(r, mc->profile_msg,
+                                  (SDL_FRect){l.card.x, l.card.y + l.card.h - 160.0f, l.card.w, 22.0f},
+                                  1.5f, mc->profile_msg_is_error ? p->danger : p->success);
+    }
+}
+
+static void render_characters(SDL_Renderer *r, const AssetsContext *assets,
+                              float win_w, float win_h, float mx, float my) {
+    const ThemePalette *p = assets_palette(assets);
+    SDL_FRect hdr = {0.0f, 0.0f, win_w, 64.0f};
+    assets_draw_panel(r, hdr, p->hud_bg, p->panel_border);
+    assets_draw_text_centered(r, "CHOOSE YOUR CHARACTER", hdr, 2.8f, p->accent);
+
+    float t = (float)SDL_GetTicks() / 1000.0f;
+    int current = characters_sanitize(assets->character_id);
+    for (int i = 0; i < characters_count(); i++) {
+        SDL_FRect c = get_character_card(i, win_w, win_h);
+        bool hov = assets_point_in_rect(mx, my, c);
+        bool sel = (current == i);
+        assets_draw_panel(r, c, hov ? p->button_hover : p->panel_bg,
+                          sel ? p->success : (hov ? p->accent : p->panel_border));
+
+        float art = fminf(c.w - 40.0f, c.h - 90.0f);
+        /* hovered character looks around: down, right, up, left */
+        Directions look = DIR_DOWN;
+        if (hov) {
+            static const Directions cycle[4] = {DIR_DOWN, DIR_RIGHT, DIR_UP, DIR_LEFT};
+            look = cycle[(int)(t * 1.5f) % 4];
+        }
+        characters_draw(r, i, p, c.x + (c.w - art) * 0.5f, c.y + 12.0f, art, look, t + (float)i);
+
+        assets_draw_text_centered(r, characters_name(i),
+                                  (SDL_FRect){c.x, c.y + c.h - 70.0f, c.w, 24.0f}, 2.2f, p->text_primary);
+        assets_draw_text_centered(r, characters_tagline(i),
+                                  (SDL_FRect){c.x, c.y + c.h - 44.0f, c.w, 18.0f}, 1.3f, p->text_muted);
+        if (sel) {
+            SDL_FRect badge = {c.x + c.w - 92.0f, c.y + 10.0f, 82.0f, 22.0f};
+            assets_draw_panel(r, badge, (SDL_Color){20, 88, 52, 230}, p->success);
+            assets_draw_text_centered(r, "SELECTED", badge, 1.3f, p->text_primary);
+        }
+    }
+    assets_draw_button(r, assets, get_characters_back_btn(win_w, win_h), "Back", 1.7f, mx, my, false, false);
 }
 
 void ui_menus_render(SDL_Renderer *r, const AssetsContext *assets,
@@ -669,6 +984,12 @@ void ui_menus_render(SDL_Renderer *r, const AssetsContext *assets,
     case SCREEN_EDITOR:
         ui_editor_render(r, assets, &mc->editor, win_w, win_h, mx, my);
         break;
+    case SCREEN_PROFILE:
+        render_profile(r, assets, mc, win_w, win_h, mx, my);
+        break;
+    case SCREEN_CHARACTERS:
+        render_characters(r, assets, win_w, win_h, mx, my);
+        break;
     }
 
     if (mc->toast_msg[0] != '\0' && SDL_GetTicks() < mc->toast_until_ms) {
@@ -702,11 +1023,7 @@ static void handle_hud_action(MenuContext *mc, GameState *gs, BoardViewState *bv
         if (audio) ui_audio_play(audio, SFX_RESET);
         break;
     case HUD_ACTION_HINT:
-        if (game_request_hint(gs) != DIR_NONE) {
-            if (audio) ui_audio_play(audio, SFX_CLICK);
-        } else {
-            ui_menus_show_toast(mc, gs->hint_remaining <= 0 ? "No hints remaining." : "No BFS hint found.");
-        }
+        request_hint(mc, gs);
         break;
     case HUD_ACTION_SAVE:
         if (game_save_progress(gs)) {
@@ -763,6 +1080,145 @@ void ui_menus_handle_event(MenuContext *mc, AssetsContext *assets,
         return;
     }
 
+    if (mc->screen == SCREEN_CHARACTERS) {
+        if (ev->type == SDL_EVENT_KEY_DOWN && ev->key.key == SDLK_ESCAPE) {
+            mc->screen = mc->characters_return_screen;
+            return;
+        }
+        if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev->button.button == SDL_BUTTON_LEFT) {
+            float mx = ev->button.x, my = ev->button.y;
+            for (int i = 0; i < characters_count(); i++) {
+                if (assets_point_in_rect(mx, my, get_character_card(i, win_w, win_h))) {
+                    assets_set_character(assets, i);
+                    if (!storage_set_profile_character(gs->profile_id, i)) {
+                        ui_menus_show_toast(mc, "Could not save your character.");
+                    } else {
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "%s is ready to push boxes!",
+                                 characters_name(i));
+                        ui_menus_show_toast(mc, msg);
+                    }
+                    if (audio) ui_audio_play(audio, SFX_TARGET);
+                    return;
+                }
+            }
+            if (assets_point_in_rect(mx, my, get_characters_back_btn(win_w, win_h))) {
+                mc->screen = mc->characters_return_screen;
+                if (audio) ui_audio_play(audio, SFX_CLICK);
+            }
+        }
+        return;
+    }
+
+    if (mc->screen == SCREEN_PROFILE) {
+        ProfileLayout l = get_profile_layout(win_w, win_h);
+        if (mc->profile_editing) {
+            char *target = (mc->edit_field == 0) ? mc->edit_nom : mc->edit_prenom;
+            bool save = false, cancel = false;
+            if (ev->type == SDL_EVENT_TEXT_INPUT) {
+                append_name_text(target, sizeof(mc->edit_nom), ev->text.text);
+                return;
+            }
+            if (ev->type == SDL_EVENT_KEY_DOWN) {
+                if (ev->key.key == SDLK_TAB || ev->key.key == SDLK_UP || ev->key.key == SDLK_DOWN) {
+                    mc->edit_field = 1 - mc->edit_field;
+                } else if (ev->key.key == SDLK_BACKSPACE) {
+                    size_t len = strlen(target);
+                    if (len > 0) target[len - 1] = '\0';
+                } else if (ev->key.key == SDLK_RETURN) {
+                    save = true;
+                } else if (ev->key.key == SDLK_ESCAPE) {
+                    cancel = true;
+                }
+            }
+            if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev->button.button == SDL_BUTTON_LEFT) {
+                float mx = ev->button.x, my = ev->button.y;
+                if (assets_point_in_rect(mx, my, l.nom_box)) mc->edit_field = 0;
+                else if (assets_point_in_rect(mx, my, l.prenom_box)) mc->edit_field = 1;
+                else if (assets_point_in_rect(mx, my, l.btn_confirm)) save = true;
+                else if (assets_point_in_rect(mx, my, l.btn_cancel)) cancel = true;
+            }
+            if (save) {
+                if (storage_rename_profile(gs->profile_id, mc->edit_nom, mc->edit_prenom)) {
+                    storage_get_profile(gs->profile_id, &mc->profile_view);
+                    game_set_profile(gs, gs->profile_id, mc->profile_view.nom, mc->profile_view.prenom);
+                    snprintf(mc->input_nom, sizeof(mc->input_nom), "%.47s", mc->profile_view.nom);
+                    snprintf(mc->input_prenom, sizeof(mc->input_prenom), "%.47s", mc->profile_view.prenom);
+                    mc->profile_editing = false;
+                    if (window) SDL_StopTextInput(window);
+                    set_profile_msg(mc, "Name updated.", false);
+                    if (audio) ui_audio_play(audio, SFX_TARGET);
+                } else {
+                    set_profile_msg(mc, "Name empty or already used by another profile.", true);
+                    if (audio) ui_audio_play(audio, SFX_DEADLOCK);
+                }
+            } else if (cancel) {
+                mc->profile_editing = false;
+                mc->profile_msg[0] = '\0';
+                if (window) SDL_StopTextInput(window);
+            }
+            return;
+        }
+
+        if (mc->profile_confirm_delete) {
+            bool yes = false, no = false;
+            if (ev->type == SDL_EVENT_KEY_DOWN && ev->key.key == SDLK_ESCAPE) no = true;
+            if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev->button.button == SDL_BUTTON_LEFT) {
+                if (assets_point_in_rect(ev->button.x, ev->button.y, l.btn_confirm)) yes = true;
+                else if (assets_point_in_rect(ev->button.x, ev->button.y, l.btn_cancel)) no = true;
+            }
+            if (yes) {
+                if (storage_delete_profile(gs->profile_id)) {
+                    game_set_profile(gs, 0, "", "");
+                    assets_set_character(assets, CHARACTER_DEFAULT);
+                    mc->input_nom[0] = '\0';
+                    mc->input_prenom[0] = '\0';
+                    mc->active_login_field = 0;
+                    mc->has_saved_game = false;
+                    snprintf(mc->login_error, sizeof(mc->login_error), "Profile deleted.");
+                    mc->profile_confirm_delete = false;
+                    mc->screen = SCREEN_LOGIN;
+                    if (window) SDL_StartTextInput(window);
+                    if (audio) ui_audio_play(audio, SFX_RESET);
+                } else {
+                    mc->profile_confirm_delete = false;
+                    set_profile_msg(mc, "Could not delete the profile.", true);
+                }
+            } else if (no) {
+                mc->profile_confirm_delete = false;
+            }
+            return;
+        }
+
+        if (ev->type == SDL_EVENT_KEY_DOWN && ev->key.key == SDLK_ESCAPE) {
+            mc->screen = SCREEN_MAIN_MENU;
+            return;
+        }
+        if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev->button.button == SDL_BUTTON_LEFT) {
+            float mx = ev->button.x, my = ev->button.y;
+            if (assets_point_in_rect(mx, my, l.btn_edit)) {
+                snprintf(mc->edit_nom, sizeof(mc->edit_nom), "%.47s", mc->profile_view.nom);
+                snprintf(mc->edit_prenom, sizeof(mc->edit_prenom), "%.47s", mc->profile_view.prenom);
+                mc->edit_field = 0;
+                mc->profile_editing = true;
+                mc->profile_msg[0] = '\0';
+                if (window) SDL_StartTextInput(window);
+            } else if (assets_point_in_rect(mx, my, l.btn_character)) {
+                mc->characters_return_screen = SCREEN_PROFILE;
+                mc->screen = SCREEN_CHARACTERS;
+            } else if (assets_point_in_rect(mx, my, l.btn_delete)) {
+                mc->profile_confirm_delete = true;
+                mc->profile_msg[0] = '\0';
+            } else if (assets_point_in_rect(mx, my, l.btn_back)) {
+                mc->screen = SCREEN_MAIN_MENU;
+            } else {
+                return;
+            }
+            if (audio) ui_audio_play(audio, SFX_CLICK);
+        }
+        return;
+    }
+
     if (mc->screen == SCREEN_LOGIN) {
         if (ev->type == SDL_EVENT_TEXT_INPUT) {
             char *target = (mc->active_login_field == 0) ? mc->input_nom : mc->input_prenom;
@@ -792,7 +1248,7 @@ void ui_menus_handle_event(MenuContext *mc, AssetsContext *assets,
                 if (mc->active_login_field == 0 && mc->input_prenom[0] == '\0') {
                     mc->active_login_field = 1;
                 } else {
-                    submit_login(mc, gs, audio, window);
+                    submit_login(mc, gs, assets, audio, window);
                 }
                 return;
             }
@@ -810,7 +1266,7 @@ void ui_menus_handle_event(MenuContext *mc, AssetsContext *assets,
                 mc->active_login_field = 1;
                 if (window) SDL_StartTextInput(window);
             } else if (assets_point_in_rect(ev->button.x, ev->button.y, l.submit_btn)) {
-                submit_login(mc, gs, audio, window);
+                submit_login(mc, gs, assets, audio, window);
             }
         }
         return;
@@ -826,6 +1282,17 @@ void ui_menus_handle_event(MenuContext *mc, AssetsContext *assets,
             float my = ev->button.y;
             MainMenuLayout l = get_main_menu_layout(mc, win_w, win_h);
 
+            if (l.chip_profile.w > 80.0f && assets_point_in_rect(mx, my, l.chip_profile)) {
+                open_profile_screen(mc, gs);
+                if (audio) ui_audio_play(audio, SFX_CLICK);
+                return;
+            }
+            if (assets_point_in_rect(mx, my, l.btn_character)) {
+                mc->characters_return_screen = SCREEN_MAIN_MENU;
+                mc->screen = SCREEN_CHARACTERS;
+                if (audio) ui_audio_play(audio, SFX_CLICK);
+                return;
+            }
             if (assets_point_in_rect(mx, my, l.btn_switch_user)) {
                 mc->screen = SCREEN_LOGIN;
                 mc->active_login_field = 0;
@@ -834,6 +1301,8 @@ void ui_menus_handle_event(MenuContext *mc, AssetsContext *assets,
                 return;
             }
             if (mc->has_saved_game && assets_point_in_rect(mx, my, l.btn_resume)) {
+                ui_solver_cancel(&mc->solver);
+                mc->optimal_pending = false;
                 if (game_resume_saved(gs, gs->profile_id)) {
                     ui_board_init(bv);
                     mc->screen = SCREEN_PLAYING;
@@ -893,7 +1362,11 @@ void ui_menus_handle_event(MenuContext *mc, AssetsContext *assets,
     if (mc->screen == SCREEN_PLAYING) {
         if (ev->type == SDL_EVENT_KEY_DOWN) {
             bool open_pause = false;
-            ui_board_handle_key(gs, bv, audio, ev->key.key, &open_pause);
+            bool want_hint = false;
+            ui_board_handle_key(gs, bv, audio, &ev->key, &open_pause, &want_hint);
+            if (want_hint) {
+                request_hint(mc, gs);
+            }
             if (open_pause) {
                 if (gs->is_test_play) {
                     gs->status = GAME_STATUS_EDITOR;
@@ -975,35 +1448,24 @@ void ui_menus_handle_event(MenuContext *mc, AssetsContext *assets,
                 if (moves && moves[0] != '\0') {
                     char title[160];
                     snprintf(title, sizeof(title), "REPLAY: %s (Your Run)", gs->level_name);
-                    if (game_start_replay(gs, gs->level_path, moves, title)) {
-                        snprintf(mc->replay_title, sizeof(mc->replay_title), "%s", title);
-                        mc->replay_return_screen = SCREEN_MAIN_MENU;
-                        mc->replay_playing = true;
-                        mc->last_replay_step_ms = SDL_GetTicks();
-                        ui_board_init(bv);
-                        mc->screen = SCREEN_REPLAY;
-                    }
+                    ui_solver_cancel(&mc->solver);
+                    mc->optimal_pending = false;
+                    start_replay_screen(mc, gs, bv, gs->level_path, moves, title, SCREEN_MAIN_MENU);
                 }
                 free(moves);
                 return;
             }
 
-            if (assets_point_in_rect(mx, my, l.btns[1])) {
-                const char *opt = game_get_optimal_solution(gs);
-                if (opt && opt[0] != '\0') {
-                    char title[160];
-                    snprintf(title, sizeof(title), "BFS OPTIMAL (%d steps): %s",
-                             gs->optimal_length, gs->level_name);
-                    if (game_start_replay(gs, gs->level_path, opt, title)) {
-                        snprintf(mc->replay_title, sizeof(mc->replay_title), "%s", title);
-                        mc->replay_return_screen = SCREEN_MAIN_MENU;
-                        mc->replay_playing = true;
-                        mc->last_replay_step_ms = SDL_GetTicks();
-                        ui_board_init(bv);
-                        mc->screen = SCREEN_REPLAY;
+            if (assets_point_in_rect(mx, my, l.btns[1]) && !mc->optimal_pending) {
+                if (gs->optimal_solution && gs->optimal_solution[0] != '\0') {
+                    watch_optimal(mc, gs, bv);
+                } else if (gs->initial_grid) {
+                    ui_solver_cancel(&mc->solver);
+                    if (ui_solver_start(&mc->solver, SOLVER_JOB_OPTIMAL, gs->initial_grid,
+                                        GAME_BFS_MAX_STATES, gs->state_version)) {
+                        mc->optimal_pending = true;
+                        ui_menus_show_toast(mc, "Computing optimal solution...");
                     }
-                } else {
-                    ui_menus_show_toast(mc, "BFS solver exceeded state limit on this map.");
                 }
                 return;
             }
@@ -1131,14 +1593,7 @@ void ui_menus_handle_event(MenuContext *mc, AssetsContext *assets,
                     char title[160];
                     snprintf(title, sizeof(title), "REPLAY: %.56s - %.40s %.40s",
                              lvl->name, e->prenom, e->nom);
-                    if (game_start_replay(gs, lvl->path, e->replay_moves, title)) {
-                        snprintf(mc->replay_title, sizeof(mc->replay_title), "%s", title);
-                        mc->replay_return_screen = SCREEN_TOP_SCORES;
-                        mc->replay_playing = true;
-                        mc->last_replay_step_ms = SDL_GetTicks();
-                        ui_board_init(bv);
-                        mc->screen = SCREEN_REPLAY;
-                    }
+                    start_replay_screen(mc, gs, bv, lvl->path, e->replay_moves, title, SCREEN_TOP_SCORES);
                     return;
                 }
             }

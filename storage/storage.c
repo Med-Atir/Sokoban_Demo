@@ -4,13 +4,22 @@
 #include "sqlite3.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#define SOKOBAN_MKDIR(path) _mkdir(path)
+#else
+#include <dirent.h>
+#define SOKOBAN_MKDIR(path) mkdir((path), 0755)
+#endif
 
 static sqlite3 *g_db = NULL;
 
@@ -26,6 +35,26 @@ static char *str_dup(const char *s) {
     return copy;
 }
 
+static bool is_existing_dir(const char *path) {
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static bool is_sep(char c) {
+    return c == '/' || c == '\\';
+}
+
+/* mkdir that succeeds if the folder is already there (also covers drive
+   roots like "C:" on Windows, which can't be created). */
+static bool make_dir(const char *path) {
+    return SOKOBAN_MKDIR(path) == 0 || errno == EEXIST || is_existing_dir(path);
+}
+
 static bool ensure_dir_recursive(const char *dir_path) {
     if (!dir_path || dir_path[0] == '\0') {
         return true;
@@ -33,26 +62,28 @@ static bool ensure_dir_recursive(const char *dir_path) {
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", dir_path);
     size_t len = strlen(tmp);
-    if (len > 0 && tmp[len - 1] == '/') {
+    if (len > 1 && is_sep(tmp[len - 1])) {
         tmp[len - 1] = '\0';
     }
     for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+        if (is_sep(*p)) {
+            char sep = *p;
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+            if (!make_dir(tmp)) {
                 return false;
             }
-            *p = '/';
+            *p = sep;
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-        return false;
-    }
-    return true;
+    return make_dir(tmp);
 }
 
 static void ensure_parent_dir(const char *file_path) {
     const char *slash = strrchr(file_path, '/');
+    const char *bslash = strrchr(file_path, '\\');
+    if (bslash && (!slash || bslash > slash)) {
+        slash = bslash;
+    }
     if (!slash) {
         return;
     }
@@ -64,6 +95,39 @@ static void ensure_parent_dir(const char *file_path) {
     memcpy(dir, file_path, dir_len);
     dir[dir_len] = '\0';
     ensure_dir_recursive(dir);
+}
+
+static bool column_exists(const char *table, const char *column) {
+    char sql[128];
+    snprintf(sql, sizeof(sql), "PRAGMA table_info(%s);", table);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool found = false;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *name = sqlite3_column_text(stmt, 1);
+        if (name && strcmp((const char *)name, column) == 0) {
+            found = true;
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+static bool add_column_if_missing(const char *table, const char *column, const char *alter_sql) {
+    if (column_exists(table, column)) {
+        return true;
+    }
+    char *errmsg = NULL;
+    if (sqlite3_exec(g_db, alter_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
+        fprintf(stderr, "[storage] migration failed (%s.%s): %s\n",
+                table, column, errmsg ? errmsg : "unknown");
+        sqlite3_free(errmsg);
+        return false;
+    }
+    return true;
 }
 
 bool storage_init_db(const char *db_path) {
@@ -90,6 +154,7 @@ bool storage_init_db(const char *db_path) {
         "    nom        TEXT NOT NULL,"
         "    prenom     TEXT NOT NULL,"
         "    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,"
+        "    character_id INTEGER NOT NULL DEFAULT 0,"
         "    UNIQUE(nom, prenom)"
         ");"
         "CREATE TABLE IF NOT EXISTS Saved ("
@@ -101,6 +166,7 @@ bool storage_init_db(const char *db_path) {
         "    elapsed_time   INTEGER NOT NULL,"
         "    undo_remaining INTEGER NOT NULL,"
         "    hint_remaining INTEGER NOT NULL,"
+        "    moves          TEXT NOT NULL DEFAULT '',"
         "    FOREIGN KEY (profile_id) REFERENCES Profile(id)"
         ");"
         "CREATE TABLE IF NOT EXISTS Score ("
@@ -118,6 +184,15 @@ bool storage_init_db(const char *db_path) {
     if (sqlite3_exec(g_db, schema_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
         fprintf(stderr, "[storage] schema init failed: %s\n", errmsg ? errmsg : "unknown");
         sqlite3_free(errmsg);
+        storage_close_db();
+        return false;
+    }
+
+    /* Upgrade databases created by older versions of the game. */
+    if (!add_column_if_missing("Profile", "character_id",
+                               "ALTER TABLE Profile ADD COLUMN character_id INTEGER NOT NULL DEFAULT 0;") ||
+        !add_column_if_missing("Saved", "moves",
+                               "ALTER TABLE Saved ADD COLUMN moves TEXT NOT NULL DEFAULT '';")) {
         storage_close_db();
         return false;
     }
@@ -162,7 +237,7 @@ bool storage_load_or_create_profile(const char *nom, const char *prenom, Profile
     memset(out_profile, 0, sizeof(Profile));
 
     const char *select_sql =
-        "SELECT id, nom, prenom, COALESCE(created_at, '') "
+        "SELECT id, nom, prenom, COALESCE(created_at, ''), character_id "
         "FROM Profile WHERE nom = ? AND prenom = ?;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(g_db, select_sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -180,6 +255,7 @@ bool storage_load_or_create_profile(const char *nom, const char *prenom, Profile
         snprintf(out_profile->nom, sizeof(out_profile->nom), "%s", c_nom ? (const char *)c_nom : "");
         snprintf(out_profile->prenom, sizeof(out_profile->prenom), "%s", c_prenom ? (const char *)c_prenom : "");
         snprintf(out_profile->created_at, sizeof(out_profile->created_at), "%s", c_date ? (const char *)c_date : "");
+        out_profile->character_id = sqlite3_column_int(stmt, 4);
         sqlite3_finalize(stmt);
         return true;
     }
@@ -211,10 +287,121 @@ bool storage_load_or_create_profile(const char *nom, const char *prenom, Profile
         snprintf(out_profile->nom, sizeof(out_profile->nom), "%s", c_nom ? (const char *)c_nom : "");
         snprintf(out_profile->prenom, sizeof(out_profile->prenom), "%s", c_prenom ? (const char *)c_prenom : "");
         snprintf(out_profile->created_at, sizeof(out_profile->created_at), "%s", c_date ? (const char *)c_date : "");
+        out_profile->character_id = sqlite3_column_int(stmt, 4);
         ok = true;
     }
     sqlite3_finalize(stmt);
     return ok;
+}
+
+bool storage_get_profile(int profile_id, Profile *out_profile) {
+    if (!g_db || profile_id <= 0 || !out_profile) {
+        return false;
+    }
+    memset(out_profile, 0, sizeof(Profile));
+    const char *sql =
+        "SELECT id, nom, prenom, COALESCE(created_at, ''), character_id "
+        "FROM Profile WHERE id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int(stmt, 1, profile_id);
+    bool ok = false;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *c_nom = sqlite3_column_text(stmt, 1);
+        const unsigned char *c_prenom = sqlite3_column_text(stmt, 2);
+        const unsigned char *c_date = sqlite3_column_text(stmt, 3);
+        out_profile->id = sqlite3_column_int(stmt, 0);
+        snprintf(out_profile->nom, sizeof(out_profile->nom), "%s", c_nom ? (const char *)c_nom : "");
+        snprintf(out_profile->prenom, sizeof(out_profile->prenom), "%s", c_prenom ? (const char *)c_prenom : "");
+        snprintf(out_profile->created_at, sizeof(out_profile->created_at), "%s", c_date ? (const char *)c_date : "");
+        out_profile->character_id = sqlite3_column_int(stmt, 4);
+        ok = true;
+    }
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool storage_rename_profile(int profile_id, const char *nom, const char *prenom) {
+    if (!g_db || profile_id <= 0 || !nom || !prenom) {
+        return false;
+    }
+    char clean_nom[64];
+    char clean_prenom[64];
+    trim_copy(nom, clean_nom, sizeof(clean_nom));
+    trim_copy(prenom, clean_prenom, sizeof(clean_prenom));
+    if (clean_nom[0] == '\0' || clean_prenom[0] == '\0') {
+        return false;
+    }
+    const char *sql = "UPDATE Profile SET nom = ?, prenom = ? WHERE id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, clean_nom, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, clean_prenom, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, profile_id);
+    int rc = sqlite3_step(stmt); /* SQLITE_CONSTRAINT if the name is taken */
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE && sqlite3_changes(g_db) == 1;
+}
+
+bool storage_set_profile_character(int profile_id, int character_id) {
+    if (!g_db || profile_id <= 0 || character_id < 0) {
+        return false;
+    }
+    const char *sql = "UPDATE Profile SET character_id = ? WHERE id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int(stmt, 1, character_id);
+    sqlite3_bind_int(stmt, 2, profile_id);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+static bool exec_with_id(const char *sql, int id) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int(stmt, 1, id);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+bool storage_delete_profile(int profile_id) {
+    if (!g_db || profile_id <= 0) {
+        return false;
+    }
+    if (sqlite3_exec(g_db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool ok = exec_with_id("DELETE FROM Saved WHERE profile_id = ?;", profile_id) &&
+              exec_with_id("DELETE FROM Score WHERE profile_id = ?;", profile_id) &&
+              exec_with_id("DELETE FROM Profile WHERE id = ?;", profile_id) &&
+              sqlite3_changes(g_db) == 1;
+    sqlite3_exec(g_db, ok ? "COMMIT;" : "ROLLBACK;", NULL, NULL, NULL);
+    return ok;
+}
+
+int storage_count_completed_levels(int profile_id) {
+    if (!g_db || profile_id <= 0) {
+        return 0;
+    }
+    const char *sql = "SELECT COUNT(*) FROM Score WHERE profile_id = ?;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_bind_int(stmt, 1, profile_id);
+    int n = (sqlite3_step(stmt) == SQLITE_ROW) ? sqlite3_column_int(stmt, 0) : 0;
+    sqlite3_finalize(stmt);
+    return n;
 }
 
 bool storage_save_game(const SavedGame *save) {
@@ -224,8 +411,8 @@ bool storage_save_game(const SavedGame *save) {
 
     const char *sql =
         "INSERT INTO Saved "
-        "(profile_id, level_id, grid_state, steps, pushes, elapsed_time, undo_remaining, hint_remaining) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "(profile_id, level_id, grid_state, steps, pushes, elapsed_time, undo_remaining, hint_remaining, moves) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(profile_id) DO UPDATE SET "
         "level_id = excluded.level_id, "
         "grid_state = excluded.grid_state, "
@@ -233,7 +420,8 @@ bool storage_save_game(const SavedGame *save) {
         "pushes = excluded.pushes, "
         "elapsed_time = excluded.elapsed_time, "
         "undo_remaining = excluded.undo_remaining, "
-        "hint_remaining = excluded.hint_remaining;";
+        "hint_remaining = excluded.hint_remaining, "
+        "moves = excluded.moves;";
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -248,6 +436,7 @@ bool storage_save_game(const SavedGame *save) {
     sqlite3_bind_int(stmt, 6, save->elapsed_time);
     sqlite3_bind_int(stmt, 7, save->undo_remaining);
     sqlite3_bind_int(stmt, 8, save->hint_remaining);
+    sqlite3_bind_text(stmt, 9, save->moves ? save->moves : "", -1, SQLITE_TRANSIENT);
 
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -261,7 +450,7 @@ bool storage_load_game(int profile_id, SavedGame *out_save) {
     memset(out_save, 0, sizeof(SavedGame));
 
     const char *sql =
-        "SELECT profile_id, level_id, grid_state, steps, pushes, elapsed_time, undo_remaining, hint_remaining "
+        "SELECT profile_id, level_id, grid_state, steps, pushes, elapsed_time, undo_remaining, hint_remaining, moves "
         "FROM Saved WHERE profile_id = ?;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -280,7 +469,9 @@ bool storage_load_game(int profile_id, SavedGame *out_save) {
         out_save->elapsed_time = sqlite3_column_int(stmt, 5);
         out_save->undo_remaining = sqlite3_column_int(stmt, 6);
         out_save->hint_remaining = sqlite3_column_int(stmt, 7);
-        found = (out_save->grid_state != NULL);
+        const unsigned char *mv = sqlite3_column_text(stmt, 8);
+        out_save->moves = str_dup(mv ? (const char *)mv : "");
+        found = (out_save->grid_state != NULL && out_save->moves != NULL);
     }
     sqlite3_finalize(stmt);
     return found;
@@ -292,6 +483,8 @@ void storage_free_saved_game(SavedGame *save) {
     }
     free(save->grid_state);
     save->grid_state = NULL;
+    free(save->moves);
+    save->moves = NULL;
 }
 
 bool storage_has_saved_game(int profile_id, int *out_level_id) {
@@ -611,15 +804,32 @@ int storage_list_levels(const char *levels_dir, LevelInfo *out_levels, int max_l
         return 0;
     }
 
+    int count = 0;
+#ifdef _WIN32
+    char pattern[600];
+    snprintf(pattern, sizeof(pattern), "%s\\*.txt", levels_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    do {
+        if (count >= max_levels) {
+            break;
+        }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
+        }
+        const char *fname = fd.cFileName;
+#else
     DIR *dir = opendir(levels_dir);
     if (!dir) {
         return 0;
     }
-
-    int count = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL && count < max_levels) {
         const char *fname = ent->d_name;
+#endif
         if (fname[0] == '.' || !ends_with_txt(fname)) {
             continue;
         }
@@ -629,8 +839,13 @@ int storage_list_levels(const char *levels_dir, LevelInfo *out_levels, int max_l
         snprintf(info->path, sizeof(info->path), "%s/%s", levels_dir, fname);
         parse_level_metadata(fname, info);
         count++;
+#ifdef _WIN32
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
     }
     closedir(dir);
+#endif
 
     if (count > 1) {
         qsort(out_levels, (size_t)count, sizeof(LevelInfo), compare_level_info);

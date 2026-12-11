@@ -216,6 +216,11 @@ static bool state_set_insert(StateSet *set, const uint16_t *key, bool *oom) {
 }
 
 BfsResult bfs_solve(const Grid *start_grid, int max_states) {
+    return bfs_solve_cancellable(start_grid, max_states, NULL);
+}
+
+BfsResult bfs_solve_cancellable(const Grid *start_grid, int max_states,
+                                const atomic_int *cancel) {
     BfsResult res = {
         .solved = false,
         .moves = NULL,
@@ -287,6 +292,9 @@ BfsResult bfs_solve(const Grid *start_grid, int max_states) {
     bool stop = false;
 
     while (!stop && q.front != NULL && res.states_explored < max_states) {
+        if (cancel && atomic_load(cancel)) {
+            break;
+        }
         cur = bfs_queue_dequeue(&q);
         res.states_explored++;
 

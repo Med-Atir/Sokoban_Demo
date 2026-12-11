@@ -7,10 +7,12 @@
 #include "core/stack.h"
 #include "core/bfs.h"
 
-#define GAME_DEFAULT_UNDO_QUOTA 15
-#define GAME_DEFAULT_HINT_QUOTA 5
+#define GAME_DEFAULT_UNDO_QUOTA 3
+#define GAME_DEFAULT_HINT_QUOTA 1
 #define GAME_BFS_MAX_STATES 250000
 
+/* Note: the class diagram's LOST status is GAME_STATUS_DEADLOCK here
+   (a box is stuck for good, so the level can no longer be won). */
 typedef enum {
     GAME_STATUS_MENU = 0,
     GAME_STATUS_PLAYING,
@@ -71,6 +73,10 @@ typedef struct {
     int replay_total;
 
     MoveAnimInfo last_move;
+
+    /* Bumped on every change to `grid` (move, undo, redo, reset, load).
+       Lets async work (e.g. a background hint search) detect stale results. */
+    unsigned int state_version;
 } GameState;
 
 /**
@@ -127,6 +133,7 @@ bool game_redo(GameState *gs);
 
 /**
  * Reset the current level back to its initial state.
+ * Undo/hint quotas are per game and are NOT refilled by a reset.
  */
 void game_reset(GameState *gs);
 
@@ -135,6 +142,22 @@ void game_reset(GameState *gs);
  * Returns the suggested direction, or DIR_NONE if unavailable.
  */
 Directions game_request_hint(GameState *gs);
+
+/**
+ * True if a hint may be requested now (playing, quota left).
+ */
+bool game_can_request_hint(const GameState *gs);
+
+/**
+ * Activate a hint computed elsewhere (e.g. on a background thread) and
+ * consume one hint from the quota. Returns false if not allowed or dir is DIR_NONE.
+ */
+bool game_apply_hint(GameState *gs, Directions dir);
+
+/**
+ * Store an optimal solution computed elsewhere. Takes ownership of `moves`.
+ */
+void game_set_optimal_solution(GameState *gs, char *moves, int length);
 
 /**
  * Compute (once, lazily) and return the optimal BFS move sequence after winning.

@@ -1,5 +1,10 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
@@ -10,14 +15,69 @@
 #include "ui/ui_board.h"
 #include "ui/ui_menus.h"
 
+#ifdef _WIN32
+#include <direct.h>
+#define SOKOBAN_CHDIR(path) _chdir(path)
+#else
+#include <unistd.h>
+#define SOKOBAN_CHDIR(path) chdir(path)
+#endif
+
 #define WINDOW_INIT_W 1120
 #define WINDOW_INIT_H 760
 #define WINDOW_MIN_W  780
 #define WINDOW_MIN_H  560
 
+static bool has_levels_dir(const char *root) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%sassets/levels", root);
+    SDL_PathInfo info;
+    return SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_DIRECTORY;
+}
+
+/* The game uses paths relative to the project folder (assets/, data/).
+   If it was started from elsewhere (e.g. double-clicking build/Sokoban.exe
+   on Windows), move to the first folder at or above the executable that
+   contains assets/levels. */
+static void enter_project_root(void) {
+    if (has_levels_dir("")) {
+        return; /* already in the right place */
+    }
+    const char *base = SDL_GetBasePath(); /* ends with a path separator */
+    if (!base) {
+        return;
+    }
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s", base);
+    for (int up = 0; up < 4; up++) {
+        if (has_levels_dir(dir)) {
+            if (SOKOBAN_CHDIR(dir) != 0) {
+                fprintf(stderr, "Warning: could not enter %s\n", dir);
+            }
+            return;
+        }
+        /* strip the last folder: "a/b/c/" -> "a/b/" */
+        size_t len = strlen(dir);
+        if (len < 2) {
+            break;
+        }
+        dir[len - 1] = '\0';
+        char *slash = strrchr(dir, '/');
+        char *bslash = strrchr(dir, '\\');
+        char *cut = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+        if (!cut) {
+            break;
+        }
+        cut[1] = '\0';
+    }
+    fprintf(stderr, "Warning: assets/levels not found; run the game from the project folder.\n");
+}
+
 int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
+
+    enter_project_root();
 
     if (!storage_init_db("data/sokoban.db")) {
         fprintf(stderr, "Failed to initialize SQLite database at data/sokoban.db\n");

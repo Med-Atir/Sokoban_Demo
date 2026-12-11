@@ -421,6 +421,12 @@ void assets_next_theme(AssetsContext *assets) {
     assets_set_theme(assets, next);
 }
 
+void assets_set_character(AssetsContext *assets, int character_id) {
+    if (assets) {
+        assets->character_id = character_id;
+    }
+}
+
 ThemeId assets_get_theme(const AssetsContext *assets) {
     return assets ? assets->active_theme : THEME_CLASSIC_WAREHOUSE;
 }

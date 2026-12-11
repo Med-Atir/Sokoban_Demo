@@ -4,9 +4,11 @@
 
 ### Main Project Features
 - **Full Gameplay:** Grid-based movement, box pushing, win detection, irreversible deadlock detection (*deadlocks*), and quick reset (*Reset*).
-- **Move History:** Unlimited or quota-based **Undo / Redo** system, backed by a dynamic stack.
+- **Move History:** **Undo / Redo** backed by a dynamic stack. Each game allows **3 undos and 1 hint**; a level reset does not refill them. The move history is stored with a saved game, so Undo and replays still work after a resume.
 - **Artificial Intelligence (BFS Solver):** In-game hint calculation (*Hint*) and **optimal solution** generation (unlocked once the level is won).
 - **Profiles, Saves & Leaderboards (SQLite3):** Identification by Last Name / First Name (`nom` / `prenom`), saving/resuming an ongoing game, high scores leaderboard per level, and a step-by-step **Replay** player.
+- **Profiles:** view your profile (completed levels, saved game), edit your name, or delete the profile with its saves and scores.
+- **Characters:** pick your character (default robot + 5 undersea characters), saved per profile. See *Adding a character* below.
 - **Level Editor & Customization:** Creation, validation, and export of custom maps (`.txt`), sound effects, and graphical theme switching.
 
 ---
@@ -33,7 +35,9 @@ Sokoban_gen/
 ├── storage/                                # SQLite3 & File persistence — Zero SDL3 dependencies
 │   └── [Agent 3] storage.h / storage.c     # SQLite3 database (profiles, saves, scores) & .txt maps
 ├── ui/                                     # Graphical and audio interface (SDL3)
-│   ├── [Agent 4] assets.h / assets.c       # Loading textures, fonts, sounds, and themes
+│   ├── [Agent 4] assets.h / assets.c       # Procedural textures, built-in bitmap font, and themes
+│   ├── [Agent 4] characters.h / characters.c # Playable characters (registry: the only file to edit to add one)
+│   ├── [Agent 1] ui_solver.h / ui_solver.c # Runs the BFS solver on a background thread (hint / optimal)
 │   ├── [Agent 4] ui_board.h / ui_board.c   # Board rendering, animations, and keyboard controls
 │   ├── [Agent 5] ui_hud.h / ui_hud.c       # In-game HUD display (steps, pushes, timer, quotas)
 │   ├── [Agent 5] ui_menus.h / ui_menus.c   # Menus, player input, Top Scores, and Replay player
@@ -42,8 +46,8 @@ Sokoban_gen/
 ├── assets/                                 # Static game resources
 │   ├── [Agent 2 & Agent 3] levels/         # Level maps (.txt)
 │   ├── [Agent 4]           img/            # Sprites and visual themes
-│   ├── [Agent 5]           fonts/          # Fonts (.ttf)
-│   └── [Agent 5]           sfx/            # Sounds (.wav / .ogg)
+│   ├── [Agent 5]           fonts/          # Unused: text uses a built-in 5x7 bitmap font
+│   └── [Agent 5]           sfx/            # Unused: sound effects are synthesized in ui_audio.c
 └── data/                                   # Runtime-generated game data
     └── [Agent 3]           sokoban.db      # SQLite3 database (players, saves, scores)
 ```
@@ -180,6 +184,7 @@ CREATE TABLE IF NOT EXISTS Profile (
     nom        TEXT NOT NULL,
     prenom     TEXT NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    character_id INTEGER NOT NULL DEFAULT 0,
     UNIQUE(nom, prenom)
 );
 
@@ -192,6 +197,7 @@ CREATE TABLE IF NOT EXISTS Saved (
     elapsed_time   INTEGER NOT NULL,
     undo_remaining INTEGER NOT NULL,
     hint_remaining INTEGER NOT NULL,
+    moves          TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (profile_id) REFERENCES Profile(id)
 );
 
@@ -207,11 +213,38 @@ CREATE TABLE IF NOT EXISTS Score (
 );
 ```
 
+Databases created by older versions are upgraded automatically on startup (missing `character_id` / `moves` columns are added).
+
+### 3. Differences from the UML diagrams (`Diagrams/`)
+- `GameStatus.LOST` in the class diagram is `GAME_STATUS_DEADLOCK` in code; the code also has `MENU`, `REPLAY` and `EDITOR`.
+- `Profile.username` in the class diagram is the pair `nom` / `prenom` in code.
+
+---
+
+## 4b. Controls & Characters
+
+| Action | Keys |
+|---|---|
+| Move | Arrow keys, or the W/A/S/D key positions (WASD on QWERTY, **ZQSD on AZERTY**) |
+| Undo (3 per game) | U, Backspace, Ctrl+Z |
+| Redo | Y, Ctrl+Y |
+| Hint (1 per game) | H — computed in the background, the window never freezes |
+| Reset | R |
+| Pause / menu | Esc or P |
+| Mute | M |
+
+### Adding a character
+Edit **only** `ui/characters.c`:
+1. Write a draw function: `static void draw_xxx(SDL_Renderer *r, const ThemePalette *p, float cx, float cy, float s, Directions dir, float t)` — `(cx, cy)` is the tile centre, `s` the tile size, `dir` the facing direction, `t` the time in seconds.
+2. Append one line to the `CHARACTERS[]` table: `{"Name", "Short tagline", draw_xxx},`.
+
+The selection screen, the board and the saved profile choice pick it up automatically. Always append at the end: profiles store the table index, and index 0 is the default.
+
 ---
 
 ## 5. Git Workflow (Strictly Local in `~/Study/Projets/Sokoban_gen`)
 
-This repository operates **strictly locally** inside `~/Study/Projets/Sokoban_gen` (there is no remote repository, so **never** run `git clone`, `git pull`, or `git push`). The `master` branch is reserved for stable, validated snapshots; **all agent development takes place locally on the `working` branch.**
+This repository operates **strictly locally** inside `~/Study/Projets/Sokoban_gen` (there is no remote repository, so **never** run `git clone`, `git pull`, or `git push`). The `main` branch is reserved for stable, validated snapshots; **all agent development takes place locally on the `working` branch.**
 
 ### 1. Initial Local Setup (ONLY ONE TIME — SKIP IF ALREADY ON `working`)
 ```bash
@@ -251,3 +284,29 @@ cmake --build build
 ```
 
 *(Remember to compile regularly to verify there are no compiler warnings or linker errors between modules.)*
+
+### Supported platforms
+The game builds and runs on **Linux** (GCC/Clang) and **Windows** (MSYS2 UCRT64 or Visual Studio 2022).
+Every push to GitHub is built and tested on all three by `.github/workflows/build.yml` (see the **Actions** tab).
+The game finds its `assets/` and `data/` folders by itself, so on Windows you can also double-click `build\Sokoban.exe`.
+
+**Visual Studio 2022:** open the folder in Visual Studio (CMake project) or run `cmake -B build` then `cmake --build build --config Release` in a Developer prompt.
+
+### Building on Windows (MSYS2 **UCRT64** terminal)
+Install the toolchain once, then configure **before** building:
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja git
+cmake -B build -G Ninja
+cmake --build build
+./build/Sokoban.exe
+```
+If `cmake` itself says `Permission denied`, the CMake install is broken or blocked: reinstall it with
+`pacman -S mingw-w64-ucrt-x86_64-cmake`, close and reopen the UCRT64 terminal, and check that
+`which cmake` prints `/ucrt64/bin/cmake`. Antivirus software can also block it.
+
+### Troubleshooting: "Permission denied"
+- **Copied folder instead of a fresh clone:** a `build/` folder made on another computer remembers that computer's paths. Delete it and build again: `rm -rf build && cmake -B build && cmake --build build`.
+- **Cloned with `sudo`:** the files then belong to root. Fix ownership with `sudo chown -R "$USER" Sokoban_Demo`, or clone again without `sudo`.
+- **Project on a USB stick, a Windows drive, or extracted from a ZIP:** these often can't run programs. Copy the project into your home folder (or run `chmod +x build/Sokoban`).
+- **Run the game from the project root** (`./build/Sokoban`), so it finds `assets/` and can create `data/sokoban.db`.
+

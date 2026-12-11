@@ -19,6 +19,12 @@ typedef struct {
     Position box_from;
     Position box_to;
 
+    /* Visual start points (in tile units). When a new move arrives before the
+       previous slide ended, the slide continues from where the sprite is drawn
+       instead of snapping back to the tile. */
+    float pstart_row, pstart_col;
+    float bstart_row, bstart_col;
+
     SDL_FRect last_board_rect;
     float last_tile_size;
 } BoardViewState;
@@ -57,11 +63,16 @@ bool ui_board_screen_to_cell(const Grid *grid, SDL_FRect viewport,
                              float mx, float my, int *out_row, int *out_col);
 
 /**
- * Process in-game keyboard shortcuts (Arrows/WASD/ZQSD, Z/U Undo, Y Redo,
- * R Reset, H Hint, M Mute, Esc/P Pause).
+ * Process in-game keyboard shortcuts.
+ * Movement: arrow keys, or the W/A/S/D key *positions* (so it is WASD on
+ * QWERTY and ZQSD on AZERTY). Undo: U, Backspace or Ctrl+Z. Redo: Y or Ctrl+Y.
+ * R Reset, H Hint, M Mute, Esc/P Pause.
+ * Hints are not computed here: `out_want_hint` is set so the caller can run
+ * the solver in the background.
  * Returns true if the input triggered an engine action.
  */
 bool ui_board_handle_key(GameState *gs, BoardViewState *bv, AudioContext *audio,
-                         SDL_Keycode key, bool *out_open_pause);
+                         const SDL_KeyboardEvent *key, bool *out_open_pause,
+                         bool *out_want_hint);
 
 #endif /* SOKOBAN_UI_BOARD_H */

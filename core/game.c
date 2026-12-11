@@ -113,6 +113,7 @@ bool game_start_level(GameState *gs, int level_id, const char *level_path, const
              level_name ? level_name : "Level");
     gs->is_test_play = false;
     reset_play_counters(gs);
+    gs->state_version++;
     gs->status = grid_lost(gs->grid) ? GAME_STATUS_DEADLOCK : GAME_STATUS_PLAYING;
     return true;
 }
@@ -140,6 +141,7 @@ bool game_start_custom_grid(GameState *gs, const Grid *editor_grid, const char *
              (name && name[0]) ? name : "Editor Test");
     gs->is_test_play = true;
     reset_play_counters(gs);
+    gs->state_version++;
     gs->status = grid_lost(gs->grid) ? GAME_STATUS_DEADLOCK : GAME_STATUS_PLAYING;
     return true;
 }
@@ -192,10 +194,51 @@ bool game_resume_saved(GameState *gs, int profile_id) {
     reset_play_counters(gs);
     gs->steps = save.steps;
     gs->pushes = save.pushes;
+
+    /* Rebuild the undo history by replaying the saved moves from the level's
+       start. This keeps Undo working after a resume and makes the replay saved
+       on victory start from the real initial position. If the moves don't
+       lead to the saved board (old save without history), keep the board as-is. */
+    if (save.moves && save.moves[0] != '\0' && found_path) {
+        Grid *rebuilt = grid_clone(init_grid);
+        bool ok = rebuilt != NULL;
+        int st = 0, pu = 0;
+        for (int i = 0; ok && save.moves[i] != '\0'; i++) {
+            Directions d = char_to_dir(save.moves[i]);
+            if (d == DIR_NONE) {
+                continue;
+            }
+            MoveResult mr = rules_move(rebuilt, d);
+            if (!mr.moved) {
+                ok = false;
+                break;
+            }
+            stack_push(&gs->undo_stack, d, mr.pushed_box);
+            st++;
+            if (mr.pushed_box) {
+                pu++;
+            }
+        }
+        char *a = ok ? grid_serialize(rebuilt) : NULL;
+        char *b = ok ? grid_serialize(saved_grid) : NULL;
+        if (ok && a && b && strcmp(a, b) == 0) {
+            grid_free(gs->grid);
+            gs->grid = rebuilt;
+            rebuilt = NULL;
+            gs->steps = st;
+            gs->pushes = pu;
+        } else {
+            stack_clear(&gs->undo_stack);
+        }
+        free(a);
+        free(b);
+        grid_free(rebuilt);
+    }
     gs->elapsed_seconds = save.elapsed_time;
     gs->undo_remaining = save.undo_remaining;
     gs->hint_remaining = save.hint_remaining;
     gs->is_test_play = false;
+    gs->state_version++;
     gs->status = grid_lost(gs->grid) ? GAME_STATUS_DEADLOCK : GAME_STATUS_PLAYING;
 
     storage_free_saved_game(&save);
@@ -215,6 +258,7 @@ bool game_save_progress(const GameState *gs) {
     if (!serialized) {
         return false;
     }
+    char *moves = stack_to_string(&gs->undo_stack);
 
     SavedGame save = {
         .profile_id = gs->profile_id,
@@ -224,11 +268,13 @@ bool game_save_progress(const GameState *gs) {
         .pushes = gs->pushes,
         .elapsed_time = gs->elapsed_seconds,
         .undo_remaining = gs->undo_remaining,
-        .hint_remaining = gs->hint_remaining
+        .hint_remaining = gs->hint_remaining,
+        .moves = moves
     };
 
     bool ok = storage_save_game(&save);
     free(serialized);
+    free(moves);
     return ok;
 }
 
@@ -271,6 +317,7 @@ bool game_move(GameState *gs, Directions dir) {
 
     stack_push(&gs->undo_stack, dir, mr.pushed_box);
     stack_clear(&gs->redo_stack);
+    gs->state_version++;
 
     gs->steps++;
     if (mr.pushed_box) {
@@ -318,6 +365,7 @@ bool game_undo(GameState *gs) {
     }
 
     stack_push(&gs->redo_stack, dir, was_push);
+    gs->state_version++;
     gs->undo_remaining--;
     if (gs->steps > 0) {
         gs->steps--;
@@ -357,6 +405,7 @@ bool game_redo(GameState *gs) {
     }
 
     stack_push(&gs->undo_stack, dir, mr.pushed_box);
+    gs->state_version++;
     gs->steps++;
     if (mr.pushed_box) {
         gs->pushes++;
@@ -404,34 +453,44 @@ void game_reset(GameState *gs) {
     gs->steps = 0;
     gs->pushes = 0;
     gs->elapsed_seconds = 0;
-    gs->undo_remaining = gs->max_undo_quota;
-    gs->hint_remaining = gs->max_hint_quota;
+    /* Quotas are per game: a reset does not give undos/hints back. */
     gs->score_saved = false;
     gs->is_new_record = false;
     memset(&gs->last_move, 0, sizeof(gs->last_move));
+    gs->state_version++;
     gs->status = grid_lost(gs->grid) ? GAME_STATUS_DEADLOCK : GAME_STATUS_PLAYING;
 }
 
-Directions game_request_hint(GameState *gs) {
-    if (!gs || !gs->grid) {
-        return DIR_NONE;
-    }
-    if (gs->status != GAME_STATUS_PLAYING) {
-        return DIR_NONE;
-    }
-    if (gs->hint_remaining <= 0) {
-        return DIR_NONE;
-    }
+bool game_can_request_hint(const GameState *gs) {
+    return gs && gs->grid && gs->status == GAME_STATUS_PLAYING && gs->hint_remaining > 0;
+}
 
-    Directions hint = bfs_get_hint(gs->grid, GAME_BFS_MAX_STATES);
-    if (hint == DIR_NONE) {
-        return DIR_NONE;
+bool game_apply_hint(GameState *gs, Directions dir) {
+    if (!game_can_request_hint(gs) || dir == DIR_NONE) {
+        return false;
     }
-
-    gs->hint_dir = hint;
+    gs->hint_dir = dir;
     gs->hint_active = true;
     gs->hint_remaining--;
-    return hint;
+    return true;
+}
+
+Directions game_request_hint(GameState *gs) {
+    if (!game_can_request_hint(gs)) {
+        return DIR_NONE;
+    }
+    Directions hint = bfs_get_hint(gs->grid, GAME_BFS_MAX_STATES);
+    return game_apply_hint(gs, hint) ? hint : DIR_NONE;
+}
+
+void game_set_optimal_solution(GameState *gs, char *moves, int length) {
+    if (!gs) {
+        free(moves);
+        return;
+    }
+    free(gs->optimal_solution);
+    gs->optimal_solution = moves;
+    gs->optimal_length = moves ? length : 0;
 }
 
 const char *game_get_optimal_solution(GameState *gs) {
@@ -504,6 +563,7 @@ bool game_start_replay(GameState *gs, const char *level_path, const char *moves,
     gs->hint_active = false;
     gs->hint_dir = DIR_NONE;
     memset(&gs->last_move, 0, sizeof(gs->last_move));
+    gs->state_version++;
     gs->status = GAME_STATUS_REPLAY;
     return true;
 }

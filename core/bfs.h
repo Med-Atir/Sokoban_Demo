@@ -1,6 +1,7 @@
 #ifndef SOKOBAN_CORE_BFS_H
 #define SOKOBAN_CORE_BFS_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include "core/grid.h"
 
@@ -39,6 +40,14 @@ void bfs_queue_clear(BfsFile *q);
  * `max_states` limits explored states (pass <= 0 for default cap, e.g. 200000).
  */
 BfsResult bfs_solve(const Grid *start_grid, int max_states);
+
+/**
+ * Same as bfs_solve(), but stops early (unsolved) as soon as `*cancel`
+ * becomes non-zero. Lets a UI thread abort a background search.
+ * `cancel` may be NULL.
+ */
+BfsResult bfs_solve_cancellable(const Grid *start_grid, int max_states,
+                                const atomic_int *cancel);
 
 /**
  * Compute the immediate next optimal direction from `current_grid`.
