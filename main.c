@@ -28,10 +28,15 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "SDL_SetAppMetadata warning: %s\n", SDL_GetError());
     }
 
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
-        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "SDL_Init(VIDEO) failed: %s\n", SDL_GetError());
         storage_close_db();
         return 1;
+    }
+
+    bool audio_subsystem_ok = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    if (!audio_subsystem_ok) {
+        fprintf(stderr, "Warning: SDL audio unavailable (%s); continuing muted.\n", SDL_GetError());
     }
 
     SDL_Window *window = SDL_CreateWindow(
@@ -69,7 +74,12 @@ int main(int argc, char *argv[]) {
     }
 
     AudioContext audio;
-    ui_audio_init(&audio);
+    if (audio_subsystem_ok) {
+        ui_audio_init(&audio);
+    } else {
+        SDL_zero(audio);
+        audio.muted = true;
+    }
 
     GameState gs;
     game_init(&gs);
